@@ -22,4 +22,4 @@ Docs, playground and the agent guide: https://lumvar.veermickey.com
 
 This package installs a prebuilt native binary for macOS (arm64, x64), Linux glibc (x64, arm64) and Windows x64.
 
-License: MIT OR Apache-2.0
+License: AGPL-3.0-or-later with the Lumvar Program and Output Exception: programs you write in Lumvar, and everything Lumvar outputs, are yours under any license. Commercial licenses for Lumvar itself are available; see https://lumvar.veermickey.com.
