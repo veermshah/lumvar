@@ -154,8 +154,11 @@ impl Parser {
                     }
                     _ => return self.err("a model identifier string"),
                 };
-                self.expect(&Tok::LBrace, "`{`")?;
                 let mut fields = Vec::new();
+                // `model m = "id"` with no field block declares a hosted API model.
+                if !self.eat(&Tok::LBrace) {
+                    return Ok(Item::Model(ModelDecl { name, hf_id, fields, span: start.to(self.prev_span()) }));
+                }
                 while !self.at(&Tok::RBrace) {
                     let k = self.ident()?;
                     self.expect(&Tok::Colon, "`:`")?;

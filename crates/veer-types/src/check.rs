@@ -21,6 +21,10 @@ pub struct ModelInfo {
     /// KV page size in tokens.
     pub block: u64,
     pub max_ctx: Option<u64>,
+    /// A hosted API model declared without KV geometry (no `layers`,
+    /// `kv_heads` or `head_dim`): token budgets still check, KV-byte budgets
+    /// cannot and are skipped by the planner.
+    pub hosted: bool,
 }
 
 impl ModelInfo {
@@ -348,6 +352,7 @@ impl<'a> Checker<'a> {
             kv_fmt: Format::Bf16,
             block: 16,
             max_ctx: None,
+            hosted: false,
         };
         let mut have = HashSet::new();
         for (k, v) in &m.fields {
@@ -365,8 +370,11 @@ impl<'a> Checker<'a> {
                 _ => self.err("V0118", k.span, format!("invalid model field `{}`", k.name)),
             }
         }
-        for req in ["layers", "kv_heads", "head_dim"] {
-            if !have.contains(req) {
+        let geom = ["layers", "kv_heads", "head_dim"];
+        // Omitting all three declares a hosted API model with unknown KV geometry.
+        info.hosted = geom.iter().all(|g| !have.contains(g));
+        for req in geom {
+            if !info.hosted && !have.contains(req) {
                 self.err("V0118", m.name.span, format!("model `{}` is missing `{req}`", m.name.name));
             }
         }

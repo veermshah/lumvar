@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use veer_plan::{human_bytes, plan_fn, plan_program};
-use veer_runtime::{http_engine, sim_engine, Dialect, Engine, Interp, ToolImpl, Value};
+use veer_runtime::{http_engine_with, sim_engine, Dialect, Engine, HttpOptions, Interp, ToolImpl, Value, ANTHROPIC_ENDPOINT};
 use veer_syntax::codes::{lookup, CODES};
 use veer_syntax::diag::render_all;
 use veer_syntax::Source;
@@ -17,8 +17,13 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum EngineKind {
+    /// Deterministic simulation (no model, no network).
     Sim,
+    /// A model server over HTTP; pick the API with --dialect.
     Http,
+    /// Anthropic Messages API (same as --engine http --dialect anthropic,
+    /// with https://api.anthropic.com as the default endpoint).
+    Anthropic,
 }
 
 #[derive(Subcommand)]
@@ -42,12 +47,29 @@ enum Cmd {
         entry: String,
         #[arg(long, value_enum, default_value = "sim")]
         engine: EngineKind,
-        /// Base URL of an OpenAI-compatible server (http engine), e.g. http://localhost:30000
-        #[arg(long, default_value = "http://localhost:8080")]
-        endpoint: String,
-        /// Structured-output dialect: sglang, vllm, llamacpp, openai
+        /// Base URL of the model server, e.g. http://localhost:30000 or https://api.openai.com
+        /// [default: http://localhost:8080; https://api.anthropic.com for --engine anthropic]
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// API dialect for --engine http: sglang, vllm, llamacpp, openai (legacy completions),
+        /// openai-chat (/v1/chat/completions), anthropic (/v1/messages)
         #[arg(long, default_value = "sglang")]
         dialect: String,
+        /// Sampling temperature [default: 0]. Not sent to Anthropic, whose API fixes sampling.
+        #[arg(long)]
+        temperature: Option<f64>,
+        /// Seconds allowed for each request attempt (connect, send and read).
+        #[arg(long, default_value_t = 120, value_name = "SECS")]
+        timeout: u64,
+        /// Retries after a 429, a 5xx or a connection error, with exponential backoff and jitter.
+        #[arg(long, default_value_t = 3)]
+        max_retries: u32,
+        /// Reasoning effort: Anthropic output_config.effort (default low) or OpenAI reasoning_effort.
+        #[arg(long, value_name = "LEVEL")]
+        effort: Option<String>,
+        /// Extra output tokens per gen for thinking models, on top of the gen's `max`.
+        #[arg(long, default_value_t = 0, value_name = "TOKENS")]
+        reasoning_headroom: u64,
         /// Override the model id sent to the server.
         #[arg(long)]
         model: Option<String>,
@@ -224,7 +246,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, model, tools, args, stats } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, effort, reasoning_headroom, model, tools, args, stats } => {
             let src = load(&file)?;
             let (prog, ck) = match frontend(&src) {
                 Ok(x) => x,
@@ -247,10 +269,29 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     sim = sim_engine();
                     &mut sim
                 }
-                EngineKind::Http => {
-                    let d = Dialect::parse(&dialect).ok_or(format!("unknown dialect `{dialect}`"))?;
-                    let key = std::env::var("VEER_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY")).ok();
-                    http = http_engine(&endpoint, d, key, model);
+                EngineKind::Http | EngineKind::Anthropic => {
+                    let d = match engine {
+                        EngineKind::Anthropic => Dialect::Anthropic,
+                        _ => Dialect::parse(&dialect).ok_or(format!("unknown dialect `{dialect}` (expected sglang, vllm, llamacpp, openai, openai-chat or anthropic)"))?,
+                    };
+                    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+                    let (key, endpoint) = if d == Dialect::Anthropic {
+                        let key = env("ANTHROPIC_API_KEY").or_else(|| env("VEER_API_KEY")).ok_or("set ANTHROPIC_API_KEY to use the Anthropic API")?;
+                        (Some(key), endpoint.unwrap_or_else(|| ANTHROPIC_ENDPOINT.to_string()))
+                    } else {
+                        (env("VEER_API_KEY").or_else(|| env("OPENAI_API_KEY")), endpoint.unwrap_or_else(|| "http://localhost:8080".to_string()))
+                    };
+                    let temperature = if d == Dialect::Anthropic {
+                        if temperature.is_some() {
+                            eprintln!("note: --temperature is ignored for Anthropic (API version 2026-10-21 does not accept sampling parameters)");
+                        }
+                        None
+                    } else {
+                        Some(temperature.unwrap_or(0.0))
+                    };
+                    let effort = effort.or_else(|| (d == Dialect::Anthropic).then(|| "low".to_string()));
+                    let opts = HttpOptions { temperature, timeout: std::time::Duration::from_secs(timeout.max(1)), max_retries, effort, reasoning_headroom, ..HttpOptions::default() };
+                    http = http_engine_with(&endpoint, d, key, model, opts);
                     &mut http
                 }
             };
@@ -291,9 +332,29 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 eprintln!("  {:<16} {:>14}", "reused tokens", s.store.reused_tokens);
                 eprintln!("  {:<16} {:>14}", "gen calls", s.gen_calls);
                 if let Some(pt) = s.server_prompt_tokens {
+                    let cached = s.server_cached_tokens.unwrap_or(0);
+                    let written = s.server_cache_write_tokens.unwrap_or(0);
+                    let fresh = pt.saturating_sub(cached + written);
                     eprintln!("  {:<16} {:>14}", "server prompt", pt);
-                    eprintln!("  {:<16} {:>14}", "server cached", s.server_cached_tokens.map(|c| c.to_string()).unwrap_or("n/a".into()));
-                    eprintln!("  (http mode: KV figures are Veer's model of the engine; token counts above use the byte bound)");
+                    eprintln!("  {:<16} {:>14}", "  cache read", s.server_cached_tokens.map(|c| c.to_string()).unwrap_or("n/a".into()));
+                    if let Some(w) = s.server_cache_write_tokens {
+                        eprintln!("  {:<16} {:>14}", "  cache write", w);
+                    }
+                    match &plan {
+                        // Uncached prompt tokens are what the provider actually prefilled.
+                        Some(p) => row("  uncached", (fresh + written).to_string(), p.prefill_tokens.to_string(), fresh + written <= p.prefill_tokens),
+                        None => eprintln!("  {:<16} {:>14}", "  uncached", fresh + written),
+                    }
+                    match (s.server_completion_tokens, &plan) {
+                        (Some(ct), Some(p)) => row("server output", ct.to_string(), p.decode_tokens.to_string(), ct <= p.decode_tokens),
+                        (Some(ct), None) => eprintln!("  {:<16} {:>14}", "server output", ct),
+                        _ => {}
+                    }
+                    if let Some(r) = s.retries.filter(|r| *r > 0) {
+                        eprintln!("  {:<16} {:>14}", "retries", r);
+                    }
+                    eprintln!("  (KV figures are modeled, not measured; planned token bounds use the byte measure, server counts the provider's tokenizer.");
+                    eprintln!("   Server output includes any thinking tokens; hosted caches are best-effort, so `uncached` can exceed the plan.)");
                 }
             }
             Ok(ExitCode::SUCCESS)

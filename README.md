@@ -35,6 +35,17 @@ LLM programs (agents, RAG, tree search) are bottlenecked by KV-cache memory and 
 
 See the [research survey](https://veer-lang.vercel.app/research/) for the papers behind each feature (SGLang, KVFlow, Leyline, AAFLOW+, transactional KV for speculative decoding, MXFP4/NVFP4 error analyses).
 
+## Run on your models
+
+The same checked program runs on Claude, OpenAI-compatible chat APIs, or your own SGLang, vLLM or llama.cpp server, with retries, timeouts, prompt caching and provider token usage shown next to the static plan:
+
+```sh
+ANTHROPIC_API_KEY=... veer run triage.veer --engine anthropic --stats
+OPENAI_API_KEY=... veer run triage.veer --engine http --dialect openai-chat --endpoint https://api.openai.com --stats
+```
+
+Hosted models can be declared without KV geometry (`model claude = "claude-sonnet-5-5"`): token budgets are still proven and KV-byte budgets are skipped with a note. Setup, flags and how `--stats` reads: [docs/providers.md](docs/providers.md).
+
 ## Layout
 
 | crate | role |
@@ -43,7 +54,7 @@ See the [research survey](https://veer-lang.vercel.app/research/) for the papers
 | `veer-numerics` | number formats, bit-exact quantization simulators, sound error-bound algebra |
 | `veer-types` | type checker: linearity, token bounds, spans (must/may), speculation, tensor bounds, information flow |
 | `veer-plan` | static planner (abstract interpretation over paged KV segments) |
-| `veer-runtime` | paged context store, `sim` and OpenAI-compatible `http` engines, interpreter |
+| `veer-runtime` | paged context store, `sim`, self-hosted (SGLang, vLLM, llama.cpp) and hosted (Anthropic, OpenAI-compatible chat) engines, interpreter |
 | `veer-cli` | the `veer` binary: `check`, `plan`, `run`, `types`, `audit`, `explain` |
 
 ## Develop
