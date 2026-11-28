@@ -96,3 +96,119 @@ fn audit_reports_violations_with_exit_code_1() {
     assert!(out.contains("✗ sink"), "{out}");
     assert!(err.contains("[L0400]"), "{err}");
 }
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lumvar-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn check_json_reports_structured_diagnostics() {
+    let dir = tmpdir("checkjson");
+    let bad = dir.join("bad.lum");
+    std::fs::write(&bad, "model m = \"x\" { layers: 1, kv_heads: 1, head_dim: 8 }\nfn main() {\n  let c = open m\n}\n").unwrap();
+    let (code, out, _) = lumvar(&["check", bad.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ok"], false);
+    let d = &v["diagnostics"][0];
+    assert_eq!(d["code"], "L0102");
+    assert_eq!(d["line"], 4);
+    assert!(d["explain"].as_str().unwrap().contains("consumed"));
+
+    let (code, out, _) = lumvar(&["check", "examples/inbox_agent.lum", "--json"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v["plans"][0]["peak_kv_bytes"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn init_sets_up_an_agent_ready_project() {
+    let dir = tmpdir("init");
+    std::fs::write(dir.join("AGENTS.md"), "# Existing rules\n\nKeep this.\n").unwrap();
+    let (code, out, err) = lumvar(&["init", dir.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    for f in ["LUMVAR.md", "AGENTS.md", "CLAUDE.md", ".claude/skills/lumvar/SKILL.md", ".mcp.json", "main.lum"] {
+        assert!(dir.join(f).exists(), "{f} missing");
+    }
+    let agents = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("Keep this.") && agents.contains("lumvar check"));
+    assert!(std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap().contains("@AGENTS.md"));
+    let mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".mcp.json")).unwrap()).unwrap();
+    assert!(mcp["mcpServers"]["lumvar"]["args"].as_array().unwrap().iter().any(|a| a == "mcp"));
+    // Running init twice keeps one Lumvar section.
+    let (code, _, _) = lumvar(&["init", dir.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    let agents = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+    assert_eq!(agents.matches("<!-- lumvar:start -->").count(), 1);
+    // The starter program checks and passes the audit.
+    let main = dir.join("main.lum");
+    let (code, _, err) = lumvar(&["check", main.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = lumvar(&["audit", main.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn every_program_in_the_agent_guide_behaves_as_documented() {
+    let guide = std::fs::read_to_string(root().join("docs/agent-guide.md")).unwrap();
+    let (code, out, _) = lumvar(&["guide"]);
+    assert_eq!(code, 0);
+    assert_eq!(out, guide);
+    let dir = tmpdir("guide");
+    let mut n = 0;
+    for (i, block) in guide.split("```lumvar\n").skip(1).enumerate() {
+        let block = block.split("```").next().unwrap();
+        let f = dir.join(format!("b{i}.lum"));
+        std::fs::write(&f, block).unwrap();
+        let (code, out, err) = lumvar(&["check", f.to_str().unwrap()]);
+        match block.find("// error[") {
+            Some(p) => {
+                let want = &block[p + 9..p + 14];
+                assert_eq!(code, 1, "block {i} should fail with {want}");
+                assert!(err.contains(&format!("[{want}]")), "block {i}: expected {want}\n{err}");
+            }
+            None => assert_eq!(code, 0, "block {i} should check\n{block}\n{out}{err}"),
+        }
+        n += 1;
+    }
+    assert!(n >= 5);
+}
+
+#[test]
+fn mcp_server_speaks_json_rpc() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumvar")).arg("mcp").current_dir(root()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let msgs = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "lumvar_check", "arguments": {"path": "examples/hello.lum"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "lumvar_audit", "arguments": {"path": "tests/ui/flow_exfiltration.lum"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "lumvar_run", "arguments": {"path": "examples/hello.lum"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "nope"}),
+    ];
+    for m in &msgs {
+        writeln!(stdin, "{m}").unwrap();
+    }
+    drop(stdin);
+    let out = BufReader::new(child.stdout.take().unwrap());
+    let replies: Vec<serde_json::Value> = out.lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+    child.wait().unwrap();
+    assert_eq!(replies.len(), 6, "notifications get no reply: {replies:?}");
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "lumvar");
+    let names: Vec<_> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert!(names.contains(&"lumvar_check".to_string()) && names.contains(&"lumvar_audit".to_string()));
+    assert_eq!(replies[2]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(replies[3]["result"]["structuredContent"]["ok"], false, "{}", replies[3]);
+    let run = &replies[4]["result"]["structuredContent"];
+    assert_eq!(run["ok"], true);
+    assert!(!run["output"].as_array().unwrap().is_empty(), "print output is captured, not written to stdout");
+    assert_eq!(replies[5]["error"]["code"], -32601);
+}

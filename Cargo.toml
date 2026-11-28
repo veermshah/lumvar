@@ -7,7 +7,7 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/veermshah/veer"
-homepage = "https://lumvar-lang.vercel.app"
+homepage = "https://lumvar.veermickey.com"
 authors = ["Veer Shah"]
 
 [workspace.dependencies]

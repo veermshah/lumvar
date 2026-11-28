@@ -173,7 +173,7 @@
         <!--<Icon Id='ProductICO' SourceFile='wix\Product.ico'/>-->
         <!--<Property Id='ARPPRODUCTICON' Value='ProductICO' />-->
 
-        <Property Id='ARPHELPLINK' Value='https://lumvar-lang.vercel.app'/>
+        <Property Id='ARPHELPLINK' Value='https://lumvar.veermickey.com'/>
         
         <UI>
             <UIRef Id='WixUI_FeatureTree'/>
