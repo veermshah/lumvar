@@ -138,6 +138,43 @@ fn enforce_choice_accepts_only_exact_options() {
     }
 }
 
+#[test]
+fn enforce_choice_matches_options_with_whitespace_or_quotes() {
+    // Options that have surrounding whitespace, or are JSON string literals
+    // themselves, must still be reachable; the raw output is tried first.
+    let opts = vec![" yes".to_string(), "no ".to_string(), "\"q\"".to_string(), "q".to_string()];
+    assert_eq!(enforce_choice(" yes", &opts).unwrap(), " yes");
+    assert_eq!(enforce_choice("no ", &opts).unwrap(), "no ");
+    assert_eq!(enforce_choice("\"q\"", &opts).unwrap(), "\"q\"");
+    assert_eq!(enforce_choice("q", &opts).unwrap(), "q");
+    assert_eq!(enforce_choice("\" yes\"", &opts).unwrap(), " yes");
+    // Trimmed / unquoted forms still fall back to an exact member.
+    let plain = vec!["yes".to_string()];
+    assert_eq!(enforce_choice(" \" yes \"\n", &plain).unwrap(), "yes");
+    for bad in ["yes", "no", " q ", "\"maybe\""] {
+        let r = enforce_choice(bad, &opts);
+        assert!(r.as_ref().map(|o| opts.contains(o)).unwrap_or(true), "{bad:?} returned a non-member {r:?}");
+    }
+    assert!(enforce_choice("maybe", &opts).is_err());
+
+    // And a whole run with such options succeeds on the sim engine.
+    let src = r#"
+model m = "org/model-1" { layers: 2, kv_heads: 2, head_dim: 16 }
+prefix SYS: m = "Q."
+fn main() {
+  let (c, v) = gen open SYS max 8 as choice[" yes", "no "]
+  print(v)
+  drop c
+}
+"#;
+    let (prog, ck, _) = veer_types::frontend(src).unwrap();
+    let mut eng = sim_engine();
+    let mut it = Interp::new(&prog, &ck, &mut eng);
+    it.echo = false;
+    it.run("main", vec![]).unwrap();
+    assert!(it.output[0] == " yes" || it.output[0] == "no ", "{:?}", it.output);
+}
+
 const ONE_TOOL: &str = r#"
 tool search(q: str<=32) -> str<=64
 fn main() {

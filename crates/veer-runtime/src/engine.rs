@@ -71,18 +71,26 @@ pub enum GenConstraint {
 }
 
 /// Fail closed on a `choice[...]` generation: accept the output only if it is
-/// exactly one of `opts` (after trimming whitespace, and after unquoting a
-/// JSON string, which is how a JSON `enum` constraint comes back). A server that
-/// ignores the constraint must not let free text through, because the compiler's
-/// information-flow proof treats a choice as one of finitely many known strings.
+/// exactly one of `opts`. The raw output is tried first, then trimmed of
+/// whitespace, then unquoted as a JSON string (how a JSON `enum` constraint
+/// comes back), then unquoted and trimmed; the first exact member of `opts`
+/// wins, so options that themselves have surrounding whitespace or look like
+/// JSON strings still match. Only a member of `opts` is ever returned. A server
+/// that ignores the constraint must not let free text through, because the
+/// compiler's information-flow proof treats a choice as one of finitely many
+/// known strings.
 pub fn enforce_choice(out: &str, opts: &[String]) -> Result<String, String> {
-    let t = out.trim();
-    let unquoted = match serde_json::from_str::<Json>(t) {
-        Ok(Json::String(s)) => Some(s),
+    let unquote = |s: &str| match serde_json::from_str::<Json>(s) {
+        Ok(Json::String(u)) => Some(u),
         _ => None,
     };
-    let cand = unquoted.as_deref().map(str::trim).unwrap_or(t);
-    match opts.iter().find(|o| o.as_str() == cand) {
+    let mut cands: Vec<String> = vec![out.to_string(), out.trim().to_string()];
+    for u in [unquote(out), unquote(out.trim())].into_iter().flatten() {
+        let t = u.trim().to_string();
+        cands.push(u);
+        cands.push(t);
+    }
+    match cands.iter().find_map(|c| opts.iter().find(|o| *o == c)) {
         Some(o) => Ok(o.clone()),
         None => {
             let shown: String = out.chars().take(80).collect();

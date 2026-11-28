@@ -1127,6 +1127,7 @@ dependencies = [
 name = "veer-runtime"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "proptest",
  "serde",
  "serde_json",
