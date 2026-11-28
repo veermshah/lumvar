@@ -158,6 +158,8 @@ fn every_program_in_the_agent_guide_behaves_as_documented() {
     let (code, out, _) = lumvar(&["guide"]);
     assert_eq!(code, 0);
     assert_eq!(out, guide);
+    // Git may check the guide out with CRLF line endings on Windows.
+    let guide = guide.replace("\r\n", "\n");
     let dir = tmpdir("guide");
     let mut n = 0;
     for (i, block) in guide.split("```lumvar\n").skip(1).enumerate() {
