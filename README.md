@@ -141,4 +141,15 @@ To publish an existing release again, run *Publish packages* by hand with its ve
 
 ## License
 
-MIT OR Apache-2.0
+Lumvar is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE), with the [Lumvar Program and Output Exception](LICENSE-EXCEPTION.md).
+
+- **Your programs are yours.** Code you write in Lumvar, and everything Lumvar outputs (diagnostics, plans, audit certificates, files from `lumvar init`), can be used and sold under any license you choose.
+- **Lumvar itself stays open.** If you modify Lumvar or build a product on top of it, including a hosted service, you must publish that work's source under the AGPL too.
+
+### Commercial licensing
+
+Commercial licenses for using or embedding Lumvar without the AGPL's obligations are available from Veer Shah. Contact: https://github.com/veermshah.
+
+Contributions are accepted under the contributor license agreement in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+The license texts are templates and not legal advice.
