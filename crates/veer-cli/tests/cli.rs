@@ -28,7 +28,7 @@ fn every_example_checks() {
 #[test]
 fn every_example_runs_within_its_plan() {
     for ex in examples() {
-        let (code, _out, err) = veer(&["run", &ex, "--stats"]);
+        let (code, _out, err) = veer(&["run", &ex, "--stats", "--mock-tools"]);
         assert_eq!(code, 0, "{ex}\n{err}");
         assert!(!err.contains('✗'), "{ex}: measured exceeded plan\n{err}");
     }

@@ -1,10 +1,11 @@
 //! Tree-walking interpreter for type-checked Veer programs.
 
-use crate::engine::{Engine, GenConstraint, GenRequest, JsonShape, ModelRef};
+use crate::engine::{enforce_choice, Engine, GenConstraint, GenRequest, JsonShape, ModelRef};
 use crate::store::{CtxId, ModelGeom};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::time::Duration;
 use veer_numerics::tensor::Tensor;
 use veer_numerics::Format;
 use veer_syntax::ast::*;
@@ -99,10 +100,13 @@ enum Flow {
 
 /// How a declared `tool` is executed.
 pub enum ToolImpl {
-    /// Run a shell command; arguments arrive as a JSON object on stdin (and as
-    /// `VEER_ARG_<name>` environment variables); stdout is the result.
+    /// Run a shell command; arguments arrive as a JSON object on stdin
+    /// (and, only with [`Interp::tool_env_args`], as `VEER_ARG_<name>`
+    /// environment variables); stdout is the result. The call is killed after
+    /// [`Interp::tool_timeout`].
     Command(String),
-    /// Deterministic stand-in used when no command is bound.
+    /// Deterministic placeholder result (`[name result for: args]`). Never used
+    /// implicitly: bind it explicitly, or opt in with [`Interp::mock_tools`].
     Echo,
     /// An in-process implementation (used by embedders and by the noninterference tests).
     Func(Box<dyn FnMut(&[Value]) -> String>),
@@ -119,11 +123,53 @@ pub struct Interp<'a> {
     pub echo: bool,
     /// Every tool call made, in order: (tool, rendered arguments).
     pub tool_log: Vec<(String, Vec<String>)>,
+    /// Answer calls to unbound tools with [`ToolImpl::Echo`] placeholders.
+    /// Off by default: an unbound tool is a runtime error, so a run never acts
+    /// on fake data by accident.
+    pub mock_tools: bool,
+    /// Also pass `Command` tool arguments as `VEER_ARG_<NAME>` environment
+    /// variables. Off by default: a command that interpolates them into a shell
+    /// line is injectable. Arguments always arrive as JSON on stdin.
+    pub tool_env_args: bool,
+    /// Kill a `Command` tool that runs longer than this and fail the run.
+    /// `None` disables the limit. Default: 60 seconds.
+    pub tool_timeout: Option<Duration>,
+    /// Runtime membership checks for `endorse`, keyed by (call path, call span):
+    /// the finite set of strings the information-flow analysis proved the
+    /// endorsed untrusted value ranges over.
+    endorse_sets: HashMap<(Vec<Span>, Span), EndorseCheck>,
+    /// Spans of the user-function calls currently executing (matches the flow analysis' call path).
+    call_path: Vec<Span>,
 }
+
+/// What the runtime checks at an `endorse` site that the analysis saw untrusted data reach.
+#[derive(Clone, Debug)]
+enum EndorseCheck {
+    OneOf(Vec<String>),
+    Bool,
+}
+
+/// Default for [`Interp::tool_timeout`].
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl<'a> Interp<'a> {
     pub fn new(prog: &'a Program, ck: &'a Checked, engine: &'a mut dyn Engine) -> Self {
-        Interp { prog, ck, engine, tools: HashMap::new(), scopes: vec![], specs: vec![], output: vec![], echo: true, tool_log: vec![] }
+        Interp {
+            prog,
+            ck,
+            engine,
+            tools: HashMap::new(),
+            scopes: vec![],
+            specs: vec![],
+            output: vec![],
+            echo: true,
+            tool_log: vec![],
+            mock_tools: false,
+            tool_env_args: false,
+            tool_timeout: Some(DEFAULT_TOOL_TIMEOUT),
+            endorse_sets: HashMap::new(),
+            call_path: vec![],
+        }
     }
 
     pub fn bind_tool(&mut self, name: &str, imp: ToolImpl) {
@@ -150,7 +196,50 @@ impl<'a> Interp<'a> {
             let mr = self.model_ref(&p.model);
             self.engine.register_prefix(&p.name, &mr, &p.text).map_err(|m| RuntimeError { message: m, span: None })?;
         }
+        self.load_endorse_checks(entry);
+        self.call_path.clear();
         self.call_fn(entry, args, Span::default())
+    }
+
+    /// Collect, from the information-flow analysis of `entry`, every `endorse`
+    /// site whose argument is untrusted together with the finite set it was
+    /// proved to range over, so the run can check membership.
+    fn load_endorse_checks(&mut self, entry: &str) {
+        self.endorse_sets.clear();
+        let (report, _) = veer_types::flow::analyze(self.prog, self.ck);
+        let Some(audit) = report.fns.iter().find(|f| f.name == entry) else { return };
+        for c in &audit.casts {
+            if c.kind != "endorse" || !c.untrusted {
+                continue;
+            }
+            let check = match &c.choices {
+                Some(opts) => EndorseCheck::OneOf(opts.clone()),
+                None => EndorseCheck::Bool,
+            };
+            self.endorse_sets.insert((c.calls.clone(), c.span), check);
+        }
+    }
+
+    fn check_endorse(&self, v: &Value, sp: Span) -> R<()> {
+        let Some(check) = self.endorse_sets.get(&(self.call_path.clone(), sp)) else { return Ok(()) };
+        let ok = match (check, v) {
+            (EndorseCheck::OneOf(opts), Value::Str(s)) => opts.iter().any(|o| o == s),
+            (EndorseCheck::Bool, Value::Bool(_)) => true,
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            let allowed = match check {
+                EndorseCheck::OneOf(opts) => format!("{opts:?}"),
+                EndorseCheck::Bool => "a bool".into(),
+            };
+            let shown = match v {
+                Value::Str(s) => format!("{:?}", s.chars().take(80).collect::<String>()),
+                other => other.to_string(),
+            };
+            Err(RuntimeError::at(sp, format!("`endorse` refused {shown}: the compiler proved this value is one of {allowed}, so the run fails closed")))
+        }
     }
 
     fn call_fn(&mut self, name: &str, args: Vec<Value>, span: Span) -> R<Value> {
@@ -429,6 +518,12 @@ impl<'a> Interp<'a> {
                 let req = GenRequest { max_tokens, stop, constraint: cons.clone() };
                 let mr = self.model_ref(&model);
                 let (nc, out) = self.engine.gen(&mr, c, &req).map_err(eng)?;
+                // Fail closed whatever the engine: the flow analysis relies on a
+                // choice being one of its listed options.
+                let out = match constraint {
+                    Some(Constraint::Choice(opts)) => enforce_choice(&out, opts).map_err(|m| RuntimeError::at(sp, m))?,
+                    _ => out,
+                };
                 let v = match constraint {
                     Some(Constraint::Json(s)) => {
                         let j: serde_json::Value = serde_json::from_str(out.trim()).map_err(|err| RuntimeError::at(sp, format!("model output is not valid JSON for `{}`: {err}\n  output: {}", s.name, out.chars().take(200).collect::<String>())))?;
@@ -514,7 +609,10 @@ impl<'a> Interp<'a> {
         let n = name.name.as_str();
         if self.ck.fns.contains_key(n) {
             let vals = args.iter().map(|a| self.eval(a)).collect::<R<Vec<_>>>()?;
-            return self.call_fn(n, vals, sp);
+            self.call_path.push(sp);
+            let r = self.call_fn(n, vals, sp);
+            self.call_path.pop();
+            return r;
         }
         if let Some(sig) = self.ck.tools.get(n).cloned() {
             let vals = args.iter().map(|a| self.eval(a)).collect::<R<Vec<_>>>()?;
@@ -547,8 +645,15 @@ impl<'a> Interp<'a> {
                 let b = self.str_of(&args[1])?;
                 Value::Bool(a.contains(&b))
             }
-            // Information-flow casts: checked statically, identity at run time.
-            "endorse" | "declassify" => self.eval(&args[0])?,
+            // Information-flow casts are checked statically. `endorse` of untrusted
+            // data also checks at run time that the value is one the compiler
+            // counted (a choice option or a bool), failing closed otherwise.
+            "endorse" => {
+                let v = self.eval(&args[0])?;
+                self.check_endorse(&v, sp)?;
+                v
+            }
+            "declassify" => self.eval(&args[0])?,
             "to_str" => Value::Str(truncate_tokens(&self.eval(&args[0])?.to_string(), 24)),
             "trim" => Value::Str(self.str_of(&args[0])?.trim().to_string()),
             "rand_uniform" => {
@@ -630,37 +735,105 @@ impl<'a> Interp<'a> {
     fn run_tool(&mut self, name: &str, params: &[(String, Ty)], vals: &[Value]) -> Result<String, String> {
         let args: serde_json::Map<String, serde_json::Value> = params.iter().zip(vals).map(|((k, _), v)| (k.clone(), value_to_json(v))).collect();
         self.tool_log.push((name.to_string(), vals.iter().map(|v| v.to_string()).collect()));
-        match self.tools.get_mut(name).unwrap_or(&mut ToolImpl::Echo) {
+        let mock = self.mock_tools;
+        let imp = match self.tools.get_mut(name) {
+            Some(imp) => imp,
+            None if mock => &mut ToolImpl::Echo,
+            None => {
+                return Err(format!(
+                    "tool `{name}` is not bound to an implementation; bind it with `--tool {name}='<command>'` (or `Interp::bind_tool`), or pass `--mock-tools` to answer every unbound tool with a placeholder"
+                ))
+            }
+        };
+        match imp {
             ToolImpl::Func(f) => Ok(f(vals)),
             ToolImpl::Echo => {
                 let parts: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
                 Ok(format!("[{name} result for: {}]", parts.join(", ")))
             }
             ToolImpl::Command(cmd) => {
-                use std::io::Write;
-                use std::process::{Command, Stdio};
-                let mut c = if cfg!(windows) {
-                    let mut c = Command::new("cmd");
-                    c.args(["/C", cmd]);
-                    c
-                } else {
-                    let mut c = Command::new("sh");
-                    c.args(["-c", cmd]);
-                    c
-                };
-                for ((k, _), v) in params.iter().zip(vals) {
-                    c.env(format!("VEER_ARG_{}", k.to_uppercase()), v.to_string());
-                }
-                let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("tool `{name}`: {e}"))?;
-                child.stdin.take().unwrap().write_all(serde_json::Value::Object(args).to_string().as_bytes()).map_err(|e| e.to_string())?;
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                if !out.status.success() {
-                    return Err(format!("tool `{name}` exited with {}", out.status));
-                }
-                Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+                let cmd = cmd.clone();
+                let env: Vec<(String, String)> = if self.tool_env_args { params.iter().zip(vals).map(|((k, _), v)| (format!("VEER_ARG_{}", k.to_uppercase()), v.to_string())).collect() } else { vec![] };
+                run_command(name, &cmd, serde_json::Value::Object(args).to_string(), &env, self.tool_timeout)
             }
         }
     }
+}
+
+/// Run one `Command` tool call: JSON arguments on stdin, stdout is the result.
+/// The process (and, on Unix, its whole process group) is killed if it outlives `timeout`.
+fn run_command(name: &str, cmd: &str, stdin: String, env: &[(String, String)], timeout: Option<Duration>) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Instant;
+    let mut c = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("tool `{name}`: {e}"))?;
+    // Feed stdin and drain stdout on their own threads so a tool that never
+    // reads its input, or never closes its output, cannot block the run past the deadline.
+    let mut sin = child.stdin.take().expect("piped stdin");
+    std::thread::spawn(move || {
+        let _ = sin.write_all(stdin.as_bytes());
+    });
+    let mut sout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let r = sout.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(r);
+    });
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let timed_out = |child: &mut std::process::Child| -> String {
+        kill_tree(child);
+        format!("tool `{name}` timed out after {}s and was killed (raise it with `--tool-timeout <secs>`, 0 for no limit)", timeout.map(|t| t.as_secs_f64()).unwrap_or(0.0))
+    };
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| format!("tool `{name}`: {e}"))? {
+            break st;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(timed_out(&mut child));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let out = match deadline {
+        Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
+            Ok(r) => r,
+            Err(_) => return Err(timed_out(&mut child)),
+        },
+        None => rx.recv().map_err(|e| e.to_string())?,
+    }
+    .map_err(|e| format!("tool `{name}`: reading output: {e}"))?;
+    if !status.success() {
+        return Err(format!("tool `{name}` exited with {status}"));
+    }
+    Ok(String::from_utf8_lossy(&out).trim_end().to_string())
+}
+
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child leads its own process group; kill the group so commands it started die too.
+        let _ = std::process::Command::new("kill").args(["-s", "KILL", "--", &format!("-{}", child.id())]).stderr(std::process::Stdio::null()).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn expr_label(e: &Expr) -> String {
@@ -747,4 +920,42 @@ fn binary(op: BinOp, x: Value, y: Value) -> Result<Value, String> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::sim_engine;
+
+    #[test]
+    fn endorse_checks_membership_per_call_path() {
+        let src = r#"
+model m = "org/model-1" { layers: 2, kv_heads: 2, head_dim: 16 }
+prefix SYS: m = "Pick."
+tool read(i: int) -> str<=64
+fn pick(c: Ctx<m>) -> (Ctx<m>, str<=8) {
+  let (c, v) = gen c ++ read(0) max 8 as choice["a", "b"]
+  return (c, endorse(v))
+}
+fn main() {
+  let (c, w) = pick(open SYS)
+  drop c
+}
+"#;
+        let (prog, ck, _) = veer_types::frontend(src).unwrap();
+        let mut eng = sim_engine();
+        let mut it = Interp::new(&prog, &ck, &mut eng);
+        it.load_endorse_checks("main");
+        assert_eq!(it.endorse_sets.len(), 1);
+        let ((path, site), check) = it.endorse_sets.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
+        assert_eq!(path.len(), 1, "keyed by the call from main");
+        assert!(matches!(&check, EndorseCheck::OneOf(o) if o == &["a".to_string(), "b".to_string()]));
+        it.call_path = path;
+        assert!(it.check_endorse(&Value::Str("a".into()), site).is_ok());
+        let err = it.check_endorse(&Value::Str("rm -rf /".into()), site).unwrap_err();
+        assert!(err.message.contains("`endorse` refused \"rm -rf /\""), "{}", err.message);
+        // Outside the analysed call path (trusted data), nothing is checked.
+        it.call_path.clear();
+        assert!(it.check_endorse(&Value::Str("anything".into()), site).is_ok());
+    }
 }

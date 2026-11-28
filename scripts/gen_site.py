@@ -72,7 +72,7 @@ cook.mkdir(parents=True, exist_ok=True)
 for slug, title, order, intro, notes in EXAMPLES:
     src = (root / "examples" / f"{slug}.veer").read_text().rstrip()
     extra = sh("types", f"examples/{slug}.veer") if slug == "quant_mlp" else sh("plan", f"examples/{slug}.veer", "--entry", "main")
-    run = sh("run", f"examples/{slug}.veer", "--stats")
+    run = sh("run", f"examples/{slug}.veer", "--stats", "--mock-tools")
     notes_md = "\n".join(f"- {n}" for n in notes)
     page = f"""---
 title: "{title}"
@@ -99,7 +99,7 @@ $ veer {"types" if slug == "quant_mlp" else "plan"} examples/{slug}.veer{"" if s
 ## Simulated run
 
 ```text
-$ veer run examples/{slug}.veer --stats
+$ veer run examples/{slug}.veer --stats --mock-tools
 {run}
 ```
 
