@@ -247,6 +247,9 @@ pub struct Expr {
     pub id: ExprId,
     pub kind: ExprKind,
     pub span: Span,
+    /// The leading keyword's span, where the parser records one (`gen`), for
+    /// diagnostics that point at the operation rather than the whole expression.
+    pub kw: Option<Span>,
 }
 
 #[derive(Clone, Debug)]

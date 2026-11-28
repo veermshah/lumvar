@@ -119,7 +119,7 @@ impl Parser {
     fn mk(&mut self, kind: ExprKind, span: Span) -> Expr {
         let id = self.next_id;
         self.next_id += 1;
-        Expr { id, kind, span }
+        Expr { id, kind, span, kw: None }
     }
 
     // ---------------------------------------------------------------- items
@@ -388,6 +388,13 @@ impl Parser {
 
     fn stmt(&mut self) -> PResult<Stmt> {
         let start = self.span();
+        let is_while = matches!(self.peek(), Tok::Ident(w) if w == "while");
+        if (is_while || matches!(self.peek(), Tok::Ident(w) if w == "loop")) && self.unbounded_loop_ahead() {
+            let what = if is_while { "`while` loops are not supported" } else { "`loop` is not supported" };
+            return Err(Diagnostic::error("V0003", self.span(), format!("{what}: loops must have a bound the compiler can see"))
+                .note("the planner needs a static trip count to bound KV memory and cost")
+                .help("write `for i in 0..MAX { ... }` with a constant `MAX`, and `return` early (or branch on a flag) once the work is done"));
+        }
         let kind = match self.peek() {
             Tok::Kw(Kw::Let) => {
                 self.bump();
@@ -422,12 +429,6 @@ impl Parser {
                 StmtKind::Rollback(self.expr()?)
             }
             Tok::Kw(Kw::If) => return self.if_stmt(),
-            Tok::Ident(w) if (w == "while" || w == "loop") && self.unbounded_loop_ahead() => {
-                let what = if w == "while" { "`while` loops are not supported" } else { "`loop` is not supported" };
-                return Err(Diagnostic::error("V0003", self.span(), format!("{what}: loops must have a bound the compiler can see"))
-                    .note("the planner needs a static trip count to bound KV memory and cost")
-                    .help("write `for i in 0..MAX { ... }` with a constant `MAX`, and `return` early (or branch on a flag) once the work is done"));
-            }
             Tok::Kw(Kw::For) => {
                 self.bump();
                 let var = self.ident()?;
@@ -453,16 +454,24 @@ impl Parser {
         Ok(s)
     }
 
-    /// `while cond {` or `loop {` at the start of a statement (and not, say, a variable called `loop`).
-    fn unbounded_loop_ahead(&self) -> bool {
+    /// `while <expr> {` or `loop {` at the start of a statement, and not a
+    /// variable that happens to be called `while` or `loop` (`while + 1`,
+    /// `while(x)`): the condition must parse as an expression on the same line
+    /// and be followed by a block.
+    fn unbounded_loop_ahead(&mut self) -> bool {
         let next = &self.toks[(self.pos + 1).min(self.toks.len() - 1)];
         if next.nl_before {
             return false;
         }
-        match self.peek() {
-            Tok::Ident(w) if w == "loop" => next.tok == Tok::LBrace,
-            _ => !matches!(next.tok, Tok::Eq | Tok::Dot | Tok::LBracket | Tok::RBrace | Tok::Semi | Tok::Eof),
+        if matches!(self.peek(), Tok::Ident(w) if w == "loop") {
+            return next.tok == Tok::LBrace;
         }
+        let (pos, next_id) = (self.pos, self.next_id);
+        self.bump();
+        let looks_like_loop = self.expr().is_ok() && self.at(&Tok::LBrace);
+        self.pos = pos;
+        self.next_id = next_id;
+        looks_like_loop
     }
 
     fn if_stmt(&mut self) -> PResult<Stmt> {
@@ -611,7 +620,7 @@ impl Parser {
                 Ok(self.mk(ExprKind::Fork(Box::new(c)), span))
             }
             Tok::Kw(Kw::Gen) => {
-                self.bump();
+                let kw = self.bump().span;
                 let ctx = self.binary(P_APPEND)?;
                 self.expect_kw(Kw::Max)?;
                 let max = self.binary(P_ADD)?;
@@ -642,7 +651,9 @@ impl Parser {
                     }
                 }
                 let stop = if self.eat_kw(Kw::Stop) { Some(Box::new(self.binary(P_ADD)?)) } else { None };
-                Ok(self.mk(ExprKind::Gen { ctx: Box::new(ctx), max: Box::new(max), constraint, stop }, start.to(self.prev_span())))
+                let mut e = self.mk(ExprKind::Gen { ctx: Box::new(ctx), max: Box::new(max), constraint, stop }, start.to(self.prev_span()));
+                e.kw = Some(kw);
+                Ok(e)
             }
             Tok::Kw(Kw::Splice) => {
                 self.bump();

@@ -151,35 +151,30 @@ fn main() {
 ```text
 $ veer check tests/ui/flow_injected_recipient.veer
 error[V0400]: argument `to` of `send_email` may be controlled by untrusted data (`send_email` is privileged)
-  --> tests/ui/flow_injected_recipient.veer:11:22
-   |
-11 |   let r = send_email(to, "Meeting notes attached.")
-   |                      ^^ 
-   = path: how the data gets here, step by step
-  ::: tests/ui/flow_injected_recipient.veer:8:14
-  |
-8 |   let page = fetch("https://example.com/meeting")
-  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 1. untrusted text enters here (`fetch`)
-  |       ^^^^ 2. it flows into `page`
-  ::: tests/ui/flow_injected_recipient.veer:9:33
-  |
-9 |   let (c, to) = gen open SYS ++ page ++ "\nWho should get the notes?" max 32
-  |                                 ^^^^ 3. it is appended to the context (`++`)
-  |                 ^^^ 4. the model reads it, so its reply depends on it (`gen`)
-  |           ^^ 5. it flows into `to`
-  ::: tests/ui/flow_injected_recipient.veer:11:22
+   --> tests/ui/flow_injected_recipient.veer:11:22
    |
 11 |   let r = send_email(to, "Meeting notes attached.")
    |                      ^^ 6. it becomes argument `to` of `send_email`
-   = note: a prompt injection in that data could choose this value
-   = help: take `to` from trusted input (a literal, a constant, or an entry parameter), or quarantine the untrusted text and endorse one of a fixed set of values:
-             let (base, pick) = speculate base {
-               let (c, v) = gen base ++ untrusted_text ++ "to?" max 16 as choice["option_a", "option_b"]
-               rollback v
-             }
-             let r = send_email(endorse(pick), ...)
-   = help: only if `to` is meant to carry untrusted text by design (a reply body that quotes an email, never a recipient, URL or command), declare it `to: ... @untrusted` on `send_email`
-   = help: run `veer explain V0400` for details
+    = path: how the data gets here, step by step
+   ::: tests/ui/flow_injected_recipient.veer:8:14
+   |
+ 8 |   let page = fetch("https://example.com/meeting")
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 1. untrusted text enters here (`fetch`)
+   |       ^^^^ 2. it flows into `page`
+   ::: tests/ui/flow_injected_recipient.veer:9:33
+   |
+ 9 |   let (c, to) = gen open SYS ++ page ++ "\nWho should get the notes?" max 32
+   |                                 ^^^^ 3. it is appended to the context (`++`)
+   |                 ^^^ 4. the model reads it, so its reply depends on it (`gen`)
+   |           ^^ 5. it flows into `to`
+    = note: a prompt injection in that data could choose this value
+    = help: take `to` from trusted input (a literal, a constant, or an entry parameter), or quarantine the untrusted text and endorse one of a fixed set of values:
+              let (base, pick) = speculate base {
+                let (c, v) = gen base ++ untrusted_text ++ "to?" max 16 as choice["option_a", "option_b"]
+                rollback v
+              }
+              let r = send_email(endorse(pick), ...)
+    = help: run `veer explain V0400` for details
 
 1 error(s)
 ```
@@ -188,14 +183,16 @@ The steps the analysis records are: a tool call or `@untrusted` / `@secret`
 entry parameter (the source), `let` bindings and assignments, `++` appends,
 `gen`, `splice` (when later KV keeps the old span's taint), calls into and
 returns from functions, and `if` / `for` decisions. A path keeps at most 8
-steps (the source and the most recent ones) and never repeats a location, so
-loops stay short and the analysis stays fast.
+steps and never repeats a location, so loops stay short and the analysis stays
+fast. A longer path keeps the source and the most recent steps, with one step
+in between that says how many were omitted (`2. ... 3 step(s) omitted`). The
+last step, the sink, labels the error's own snippet.
 
 The suggested fix depends on the error:
 
 | error | suggested fix |
 |---|---|
-| V0400 (untrusted argument) | take the value from trusted input, or quarantine the text in `speculate { ... rollback v }` and pass `endorse(pick)` of a `choice[...]`; or, only for a parameter meant to carry that text (never a recipient), declare it `@untrusted` |
+| V0400 (untrusted argument) | take the value from trusted input, or quarantine the text in `speculate { ... rollback v }` and pass `endorse(pick)` of a `choice[...]` |
 | V0401 (untrusted branch) | decide on trusted data, or branch on `endorse(verdict)` of a quarantined `choice[...]` |
 | V0402 (secret to egress) | `declassify(x)` with a comment saying why, when `x` is trusted; otherwise keep the secret out of the context, or release `declassify(endorse(pick))` of a quarantined choice |
 | V0403 (secret branch) | decide on public data, or branch on a declassified (and, if untrusted, endorsed) condition |

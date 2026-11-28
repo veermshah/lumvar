@@ -132,3 +132,15 @@ fn unbounded_loop_has_a_dedicated_error() {
     assert!(err.contains("[V0003]") && err.contains("for i in 0..MAX"), "{err}");
     assert!(!err.contains("expected an expression"), "{err}");
 }
+
+#[test]
+fn variables_named_while_or_loop_still_parse() {
+    let dir = std::env::temp_dir().join(format!("veer-while-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("w.veer");
+    std::fs::write(&f, "fn f(x: int) -> int { return x }\nfn main() {\n  let while = 1\n  let loop = while + 1\n  print(f(while))\n  while + 1\n  print(loop)\n}\n").unwrap();
+    let (code, out, err) = veer(&["check", f.to_str().unwrap()]);
+    assert!(!err.contains("[V0003]"), "{err}");
+    assert_eq!(code, 0, "{out}\n{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

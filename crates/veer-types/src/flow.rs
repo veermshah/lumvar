@@ -110,6 +110,8 @@ struct PathNode {
     span: Span,
     what: String,
     parent: Option<PathId>,
+    /// For an elision step: how many steps it stands for (0 for a real step).
+    omitted: usize,
 }
 
 /// Hash-consed provenance chains. Each node is one step; a label points at the
@@ -123,43 +125,67 @@ struct Paths {
 
 impl Paths {
     fn intern(&mut self, span: Span, what: String, parent: Option<PathId>) -> PathId {
+        self.intern_node(span, what, parent, 0)
+    }
+
+    fn intern_node(&mut self, span: Span, what: String, parent: Option<PathId>, omitted: usize) -> PathId {
         let key = (span, what, parent);
         if let Some(id) = self.index.get(&key) {
             return *id;
         }
         let id = PathId(self.nodes.len() as u32);
-        self.nodes.push(PathNode { span, what: key.1.clone(), parent });
+        self.nodes.push(PathNode { span, what: key.1.clone(), parent, omitted });
         self.index.insert(key, id);
         id
     }
 
-    /// The steps of a chain, source first.
-    fn chain(&self, id: Option<PathId>) -> Vec<PathStep> {
+    fn node(&self, id: PathId) -> &PathNode {
+        &self.nodes[id.0 as usize]
+    }
+
+    /// The node ids of a chain, source first.
+    fn chain_ids(&self, id: Option<PathId>) -> Vec<PathId> {
         let mut out = Vec::new();
         let mut cur = id;
-        while let Some(PathId(i)) = cur {
-            let n = &self.nodes[i as usize];
-            out.push(PathStep { span: n.span, what: n.what.clone() });
-            cur = n.parent;
+        while let Some(i) = cur {
+            out.push(i);
+            cur = self.node(i).parent;
         }
         out.reverse();
         out
     }
 
+    /// The steps of a chain, source first. An elision step has an empty span
+    /// (at the first step it stands for).
+    fn chain(&self, id: Option<PathId>) -> Vec<PathStep> {
+        self.chain_ids(id).into_iter().map(|i| PathStep { span: self.node(i).span, what: self.node(i).what.clone() }).collect()
+    }
+
     /// Add a step, unless the chain already passes through `span` (loops, re-binding).
+    /// A full chain keeps its source, one elision step counting what was dropped,
+    /// and the most recent steps; one slot is left for the sink, which the
+    /// diagnostic adds.
     fn extend(&mut self, p: PathId, span: Span, what: &str) -> PathId {
-        let chain = self.chain(Some(p));
-        if chain.iter().any(|s| s.span == span) {
+        let ids = self.chain_ids(Some(p));
+        if ids.iter().any(|&i| self.node(i).span == span) {
             return p;
         }
-        // One slot is left for the sink, which the diagnostic adds.
-        if chain.len() < MAX_PATH_STEPS - 1 {
+        if ids.len() < MAX_PATH_STEPS - 1 {
             return self.intern(span, what.to_string(), Some(p));
         }
-        let keep = MAX_PATH_STEPS - 3;
-        let mut id = self.intern(chain[0].span, chain[0].what.clone(), None);
-        for st in &chain[chain.len() - keep..] {
-            id = self.intern(st.span, st.what.clone(), Some(id));
+        let (prev, rest) = if self.node(ids[1]).omitted > 0 { (Some(ids[1]), &ids[2..]) } else { (None, &ids[1..]) };
+        let keep = MAX_PATH_STEPS - 4;
+        let dropped = &rest[..rest.len() - keep];
+        let omitted = prev.map(|e| self.node(e).omitted).unwrap_or(0) + dropped.len();
+        let at = prev.or(dropped.first().copied()).map(|i| self.node(i).span.start).unwrap_or(0);
+        let src = self.node(ids[0]);
+        let (src_span, src_what) = (src.span, src.what.clone());
+        let mut id = self.intern(src_span, src_what, None);
+        id = self.intern_node(Span::new(at, at), format!("... {omitted} step(s) omitted"), Some(id), omitted);
+        for &i in &rest[rest.len() - keep..] {
+            let n = self.node(i);
+            let (sp, w) = (n.span, n.what.clone());
+            id = self.intern(sp, w, Some(id));
         }
         self.intern(span, what.to_string(), Some(id))
     }
@@ -558,8 +584,14 @@ impl<'a> An<'a> {
         self.step_dims(l, true, true, span, what)
     }
 
-    fn step_val(&mut self, mut v: FVal, span: Span, what: &str) -> FVal {
-        v.map_labels(&mut |l| self.step(l, span, what));
+    /// Record a step on every label in `v`. The message is only built when `v` is tainted.
+    fn step_val(&mut self, mut v: FVal, span: Span, what: impl FnOnce() -> String) -> FVal {
+        let l = v.label();
+        if !l.untrusted && !l.secret {
+            return v;
+        }
+        let what = what();
+        v.map_labels(&mut |l| self.step(l, span, &what));
         v
     }
 
@@ -642,7 +674,7 @@ impl<'a> An<'a> {
                     l
                 });
             } else {
-                v = self.step_val(v, p.name.span, &format!("it is passed in as parameter `{pname}` of `{}`", f.name.name));
+                v = self.step_val(v, p.name.span, || format!("it is passed in as parameter `{pname}` of `{}`", f.name.name));
             }
             scope.insert(pname.clone(), v);
         }
@@ -681,7 +713,7 @@ impl<'a> An<'a> {
     fn bind(&mut self, st: &mut St, pat: &Pattern, v: FVal) {
         match pat {
             Pattern::Ident(id) => {
-                let v = self.step_val(v, id.span, &format!("it flows into `{}`", id.name));
+                let v = self.step_val(v, id.span, || format!("it flows into `{}`", id.name));
                 st.scopes.last_mut().unwrap().insert(id.name.clone(), v);
             }
             Pattern::Wildcard(_) => {}
@@ -704,7 +736,7 @@ impl<'a> An<'a> {
     fn assign(&mut self, st: &mut St, pat: &Pattern, v: FVal) {
         match pat {
             Pattern::Ident(id) => {
-                let v = self.step_val(v, id.span, &format!("it flows into `{}`", id.name));
+                let v = self.step_val(v, id.span, || format!("it flows into `{}`", id.name));
                 for s in st.scopes.iter_mut().rev() {
                     if let Some(slot) = s.get_mut(&id.name) {
                         *slot = v;
@@ -914,7 +946,7 @@ impl<'a> An<'a> {
                 };
                 // The model is an arbitrary function of its whole context.
                 let kv = last_kv(&segs).join(st.eff_pc()).join(sl);
-                let kw = Span::new(e.span.start, (e.span.start + 3).min(e.span.end));
+                let kw = e.kw.unwrap_or(e.span);
                 let kv = self.step(kv, kw, "the model reads it, so its reply depends on it (`gen`)");
                 segs.push(Seg { name: None, kv });
                 let choices = match constraint {
@@ -1009,7 +1041,7 @@ impl<'a> An<'a> {
                 vals.push(v);
             }
             let r = self.run_fn(f, vals, Some(span), st.eff_pc());
-            return self.step_val(r, span, &format!("it comes back from `{n}`"));
+            return self.step_val(r, span, || format!("it comes back from `{n}`"));
         }
         if let Some(tf) = self.tools.get(n).cloned() {
             let pc = st.eff_pc();
@@ -1017,7 +1049,7 @@ impl<'a> An<'a> {
             let mut arg_labels = Vec::new();
             let mut ok = true;
             let mut viol_path: Option<Vec<PathStep>> = None;
-            for (a, (pname, req)) in args.iter().zip(&tf.params) {
+            for (ai, (a, (pname, req))) in args.iter().zip(&tf.params).enumerate() {
                 let l = self.eval(st, a).label();
                 joined = joined.join(l);
                 arg_labels.push((pname.clone(), l));
@@ -1028,7 +1060,7 @@ impl<'a> An<'a> {
                     viol_path.get_or_insert_with(|| self.path_to(l, false, a.span, last.clone()));
                     let d = Diagnostic::error("V0400", a.span, format!("argument `{pname}` of `{n}` may be controlled by untrusted data ({why})"));
                     let d = self.with_path(d, l, false, a.span, last);
-                    self.push(d.note("a prompt injection in that data could choose this value").help(help_untrusted_arg(n, pname)[0].clone()).help(help_untrusted_arg(n, pname)[1].clone()));
+                    self.push(d.note("a prompt injection in that data could choose this value").help(help_untrusted_arg(n, &tf.params, ai)));
                 }
                 if req.public && l.secret {
                     ok = false;
@@ -1037,7 +1069,7 @@ impl<'a> An<'a> {
                     viol_path.get_or_insert_with(|| self.path_to(l, true, a.span, last.clone()));
                     let d = Diagnostic::error("V0402", a.span, format!("argument `{pname}` of `{n}` may contain secret data ({why})"));
                     let d = self.with_path(d, l, true, a.span, last);
-                    self.push(d.note("this would let an attacker exfiltrate it").help(help_secret_arg(n, pname, l.untrusted)));
+                    self.push(d.note("this would let an attacker exfiltrate it").help(help_secret_arg(n, &tf.params, ai, l.untrusted)));
                 }
             }
             if tf.privileged && pc.untrusted {
@@ -1155,18 +1187,26 @@ const HELP_QUARANTINE_CHOICE: &str = "read the untrusted text inside a quarantin
   }
   let choice = endorse(pick)   // the attacker can only pick \"a\" or \"b\"";
 
-fn help_untrusted_arg(tool: &str, param: &str) -> [String; 2] {
-    [
-        format!(
-            "take `{param}` from trusted input (a literal, a constant, or an entry parameter), or quarantine the untrusted text and endorse one of a fixed set of values:
+/// `tool(..., value, ...)` with `value` in the offending parameter's slot.
+fn call_sketch(tool: &str, params: &[(String, Req)], at: usize, value: &str) -> String {
+    let args: Vec<&str> = (0..params.len().max(at + 1)).map(|i| if i == at { value } else { "..." }).collect();
+    format!("{tool}({})", args.join(", "))
+}
+
+// Never suggests `@untrusted`: V0400 on a tool argument only fires for a
+// parameter that is privileged or annotated `@trusted`, and loosening either is
+// exactly the change an injection needs.
+fn help_untrusted_arg(tool: &str, params: &[(String, Req)], at: usize) -> String {
+    let param = &params[at].0;
+    format!(
+        "take `{param}` from trusted input (a literal, a constant, or an entry parameter), or quarantine the untrusted text and endorse one of a fixed set of values:
   let (base, pick) = speculate base {{
     let (c, v) = gen base ++ untrusted_text ++ \"{param}?\" max 16 as choice[\"option_a\", \"option_b\"]
     rollback v
   }}
-  let r = {tool}(endorse(pick), ...)"
-        ),
-        format!("only if `{param}` is meant to carry untrusted text by design (a reply body that quotes an email, never a recipient, URL or command), declare it `{param}: ... @untrusted` on `{tool}`"),
-    ]
+  let r = {}",
+        call_sketch(tool, params, at, "endorse(pick)")
+    )
 }
 
 fn help_untrusted_pc(tool: &str) -> String {
@@ -1192,7 +1232,8 @@ fn help_secret_value(untrusted: bool) -> String {
     }
 }
 
-fn help_secret_arg(tool: &str, param: &str, untrusted: bool) -> String {
+fn help_secret_arg(tool: &str, params: &[(String, Req)], at: usize, untrusted: bool) -> String {
+    let param = &params[at].0;
     if untrusted {
         format!(
             "generate `{param}` from a context that never held the secret, or read the secret only inside a quarantine and release a fixed choice:
@@ -1200,10 +1241,14 @@ fn help_secret_arg(tool: &str, param: &str, untrusted: bool) -> String {
     let (c, v) = gen base ++ secret_text ++ \"Answer:\" max 16 as choice[\"a\", \"b\"]
     rollback v
   }}
-  let r = {tool}(declassify(endorse(pick)))   // say why releasing this choice is fine"
+  let r = {}   // say why releasing this choice is fine",
+            call_sketch(tool, params, at, "declassify(endorse(pick))")
         )
     } else {
-        format!("if `{tool}` may see it, release it explicitly: `{tool}(declassify(x))`, with a comment saying why; otherwise remove the secret from what `{param}` is built from")
+        format!(
+            "if `{tool}` may see it, release it explicitly: `{}`, with a comment saying why; otherwise remove the secret from what `{param}` is built from",
+            call_sketch(tool, params, at, "declassify(x)")
+        )
     }
 }
 
