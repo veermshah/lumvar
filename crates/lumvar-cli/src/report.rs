@@ -726,7 +726,9 @@ mod tests {
         let abs = artifact_location(&cwd.join("src/report.rs").to_string_lossy());
         assert_eq!(abs, rel, "absolute paths under the root become relative");
         let outside = artifact_location("/definitely/not/under/the/repo.lum");
-        assert_eq!(outside["uri"], "file:///definitely/not/under/the/repo.lum");
+        // On Windows the absolute path also carries the current drive (file:///D:/...).
+        let uri = outside["uri"].as_str().unwrap();
+        assert!(uri.starts_with("file:///") && uri.ends_with("/definitely/not/under/the/repo.lum"), "{uri}");
         assert!(outside.get("uriBaseId").is_none());
     }
 
