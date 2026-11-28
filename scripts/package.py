@@ -57,7 +57,7 @@ def glibc_tag(binary: bytes, arch: str) -> str:
 def write_npm(out: pathlib.Path, version: str, bins: dict):
     npm = out / "npm"
     shutil.rmtree(npm, ignore_errors=True)
-    licenses = [ROOT / "LICENSE-MIT", ROOT / "LICENSE-APACHE"]
+    licenses = [ROOT / "LICENSE", ROOT / "LICENSE-EXCEPTION.md"]
     optional = {}
     for target, data in bins.items():
         os_, cpu, _ = TARGETS[target]
@@ -76,10 +76,10 @@ def write_npm(out: pathlib.Path, version: str, bins: dict):
             "description": f"The lumvar binary for {os_}-{cpu}. Install `lumvar` instead.",
             "homepage": HOMEPAGE,
             "repository": {"type": "git", "url": f"git+{REPO}.git"},
-            "license": "MIT OR Apache-2.0",
+            "license": "AGPL-3.0-or-later",
             "os": [os_],
             "cpu": [cpu],
-            "files": ["bin/", "LICENSE-MIT", "LICENSE-APACHE"],
+            "files": ["bin/", "LICENSE", "LICENSE-EXCEPTION.md"],
             "preferUnplugged": True,
         }
         if os_ == "linux":
@@ -102,10 +102,10 @@ def write_npm(out: pathlib.Path, version: str, bins: dict):
         "homepage": HOMEPAGE,
         "repository": {"type": "git", "url": f"git+{REPO}.git"},
         "bugs": {"url": f"{REPO}/issues"},
-        "license": "MIT OR Apache-2.0",
+        "license": "AGPL-3.0-or-later",
         "author": "Veer Shah",
         "bin": {"lumvar": "bin/lumvar.js"},
-        "files": ["bin/", "README.md", "LICENSE-MIT", "LICENSE-APACHE"],
+        "files": ["bin/", "README.md", "LICENSE", "LICENSE-EXCEPTION.md"],
         "engines": {"node": ">=18"},
         "optionalDependencies": dict(sorted(optional.items())),
     }
@@ -135,9 +135,9 @@ def write_wheel(out: pathlib.Path, version: str, target: str, binary: bytes):
         f"Summary: {DESCRIPTION}",
         f"Home-page: {HOMEPAGE}",
         "Author: Veer Shah",
-        "License-Expression: MIT OR Apache-2.0",
-        "License-File: LICENSE-MIT",
-        "License-File: LICENSE-APACHE",
+        "License-Expression: AGPL-3.0-or-later",
+        "License-File: LICENSE",
+        "License-File: LICENSE-EXCEPTION.md",
         f"Project-URL: Homepage, {HOMEPAGE}",
         f"Project-URL: Documentation, {HOMEPAGE}/agents/",
         f"Project-URL: Source, {REPO}",
@@ -147,6 +147,7 @@ def write_wheel(out: pathlib.Path, version: str, target: str, binary: bytes):
         "Classifier: Topic :: Software Development :: Compilers",
         "Classifier: Topic :: Security",
         "Classifier: Programming Language :: Rust",
+        "Classifier: License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
         "Requires-Python: >=3.8",
         "Description-Content-Type: text/markdown",
         "",
@@ -155,8 +156,8 @@ def write_wheel(out: pathlib.Path, version: str, target: str, binary: bytes):
     di = f"{dist}.dist-info"
     files.append((f"{di}/METADATA", metadata.encode(), False))
     files.append((f"{di}/WHEEL", f"Wheel-Version: 1.0\nGenerator: lumvar-package\nRoot-Is-Purelib: false\nTag: py3-none-{tag}\n".encode(), False))
-    files.append((f"{di}/licenses/LICENSE-MIT", (ROOT / "LICENSE-MIT").read_bytes(), False))
-    files.append((f"{di}/licenses/LICENSE-APACHE", (ROOT / "LICENSE-APACHE").read_bytes(), False))
+    files.append((f"{di}/licenses/LICENSE", (ROOT / "LICENSE").read_bytes(), False))
+    files.append((f"{di}/licenses/LICENSE-EXCEPTION.md", (ROOT / "LICENSE-EXCEPTION.md").read_bytes(), False))
     record = "".join(f"{p},{record_hash(b)},{len(b)}\n" for p, b, _ in files) + f"{di}/RECORD,,\n"
     files.append((f"{di}/RECORD", record.encode(), False))
     path = out / "pypi" / f"lumvar-{version}-py3-none-{tag}.whl"
