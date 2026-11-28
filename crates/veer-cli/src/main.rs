@@ -27,6 +27,7 @@ enum EngineKind {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once; boxing would only obscure the clap derive
 enum Cmd {
     /// Type-check a program and run the static planner (budgets, context length, splice costs).
     Check { file: PathBuf },
@@ -55,21 +56,26 @@ enum Cmd {
         /// openai-chat (/v1/chat/completions), anthropic (/v1/messages)
         #[arg(long, default_value = "sglang")]
         dialect: String,
-        /// Sampling temperature [default: 0]. Not sent to Anthropic, whose API fixes sampling.
+        /// Sampling temperature [default: 0 for completion dialects, unset for openai-chat].
+        /// Not sent to Anthropic, whose API fixes sampling.
         #[arg(long)]
         temperature: Option<f64>,
         /// Seconds allowed for each request attempt (connect, send and read).
         #[arg(long, default_value_t = 120, value_name = "SECS")]
         timeout: u64,
-        /// Retries after a 429, a 5xx or a connection error, with exponential backoff and jitter.
+        /// Retries after a 408, 409, 429, a 5xx or a connection error, with exponential backoff and jitter.
         #[arg(long, default_value_t = 3)]
         max_retries: u32,
+        /// Overall seconds allowed for one gen, across all attempts and backoff [default: none].
+        #[arg(long, value_name = "SECS")]
+        request_deadline: Option<u64>,
         /// Reasoning effort: Anthropic output_config.effort (default low) or OpenAI reasoning_effort.
         #[arg(long, value_name = "LEVEL")]
         effort: Option<String>,
-        /// Extra output tokens per gen for thinking models, on top of the gen's `max`.
-        #[arg(long, default_value_t = 0, value_name = "TOKENS")]
-        reasoning_headroom: u64,
+        /// Extra output tokens per gen for thinking models, on top of the gen's `max`
+        /// [default: 1024 for Anthropic, 0 otherwise].
+        #[arg(long, value_name = "TOKENS")]
+        reasoning_headroom: Option<u64>,
         /// Override the model id sent to the server.
         #[arg(long)]
         model: Option<String>,
@@ -246,7 +252,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, effort, reasoning_headroom, model, tools, args, stats } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, args, stats } => {
             let src = load(&file)?;
             let (prog, ck) = match frontend(&src) {
                 Ok(x) => x,
@@ -286,11 +292,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                             eprintln!("note: --temperature is ignored for Anthropic (API version 2026-10-21 does not accept sampling parameters)");
                         }
                         None
+                    } else if d == Dialect::OpenAiChat {
+                        // Reasoning models reject non-default temperatures: send one only when asked.
+                        temperature
                     } else {
                         Some(temperature.unwrap_or(0.0))
                     };
+                    let reasoning_headroom = reasoning_headroom.unwrap_or(if d == Dialect::Anthropic { 1024 } else { 0 });
+                    let deadline = request_deadline.map(|s| std::time::Duration::from_secs(s.max(1)));
                     let effort = effort.or_else(|| (d == Dialect::Anthropic).then(|| "low".to_string()));
-                    let opts = HttpOptions { temperature, timeout: std::time::Duration::from_secs(timeout.max(1)), max_retries, effort, reasoning_headroom, ..HttpOptions::default() };
+                    let opts = HttpOptions { temperature, timeout: std::time::Duration::from_secs(timeout.max(1)), max_retries, deadline, effort, reasoning_headroom, ..HttpOptions::default() };
                     http = http_engine_with(&endpoint, d, key, model, opts);
                     &mut http
                 }

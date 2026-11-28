@@ -44,7 +44,7 @@ ANTHROPIC_API_KEY=... veer run triage.veer --engine anthropic --stats
 OPENAI_API_KEY=... veer run triage.veer --engine http --dialect openai-chat --endpoint https://api.openai.com --stats
 ```
 
-Hosted models can be declared without KV geometry (`model claude = "claude-sonnet-5-5"`): token budgets are still proven and KV-byte budgets are skipped with a note. Setup, flags and how `--stats` reads: [docs/providers.md](docs/providers.md).
+Hosted models can be declared without KV geometry (`model claude = "claude-sonnet-5-5"`): token budgets are still proven, KV-byte budgets count only models with declared geometry, and off-script or over-budget output fails closed. Setup, flags and how `--stats` reads: [docs/providers.md](docs/providers.md).
 
 ## Layout
 

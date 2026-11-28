@@ -184,6 +184,12 @@ impl<B: Backend> Engine for StoreEngine<B> {
         self.gen_calls += 1;
         let (out, ntok) = self.backend.complete(m.hf_id, &prompt, req)?;
         let t = ntok.unwrap_or_else(|| tokens(&out));
+        // Fail closed: nothing longer than the gen's budget may enter the
+        // context (the planner's bounds depend on it). `t` is the server's
+        // token count when it reports an exact one, else the byte measure.
+        if t > req.max_tokens {
+            return Err(format!("model output is {t} tokens, over the gen budget of {}", req.max_tokens));
+        }
         let n = self.store.append(&m.geom, c, &out, t, None, true)?;
         Ok((n, out))
     }
@@ -314,8 +320,10 @@ pub struct HttpOptions {
     pub temperature: Option<f64>,
     /// Timeout for one request attempt (connect, send and read).
     pub timeout: Duration,
-    /// Retries after a 429, a 5xx or a connection error (so `max_retries + 1` attempts).
+    /// Retries after a 408, 409, 429, a 5xx or a connection error (so `max_retries + 1` attempts).
     pub max_retries: u32,
+    /// Overall limit for one gen across all attempts and backoff sleeps.
+    pub deadline: Option<Duration>,
     /// First backoff step; doubles each retry, with jitter, capped at 30 s.
     pub retry_base: Duration,
     /// Anthropic `output_config.effort` (`low` .. `max`).
@@ -327,7 +335,7 @@ pub struct HttpOptions {
 
 impl Default for HttpOptions {
     fn default() -> Self {
-        HttpOptions { temperature: Some(0.0), timeout: Duration::from_secs(120), max_retries: 3, retry_base: Duration::from_millis(500), effort: None, reasoning_headroom: 0 }
+        HttpOptions { temperature: Some(0.0), timeout: Duration::from_secs(120), max_retries: 3, deadline: None, retry_base: Duration::from_millis(500), effort: None, reasoning_headroom: 0 }
     }
 }
 
@@ -431,11 +439,9 @@ impl HttpBackend {
             "messages": messages,
             "max_completion_tokens": self.provider_max(req),
         });
+        // `stop` is applied client-side (reasoning models reject the parameter).
         if let Some(t) = self.opts.temperature {
             body["temperature"] = json!(t);
-        }
-        if let Some(s) = &req.stop {
-            body["stop"] = json!([s]);
         }
         if let Some(e) = &self.opts.effort {
             body["reasoning_effort"] = json!(e);
@@ -465,7 +471,7 @@ impl HttpBackend {
             _ => body["messages"] = json!([{"role": "user", "content": prompt.text}]),
         }
         // Whitespace-only stop sequences are rejected by the API; those are applied client-side.
-        if let Some(s) = req.stop.as_ref().filter(|s| !s.trim().is_empty()) {
+        if let Some(s) = req.stop.as_ref().filter(|s| !s.trim().is_empty() && matches!(req.constraint, GenConstraint::None)) {
             body["stop_sequences"] = json!([s]);
         }
         let mut cfg = serde_json::Map::new();
@@ -502,6 +508,7 @@ impl HttpBackend {
                 }
                 let text = msg["content"].as_str().ok_or("response has no choices[0].message.content")?;
                 let text = unwrap_structured(&truncate_at_stop(text, req), &req.constraint);
+                check_choice(&text, &req.constraint)?;
                 let mut usage = v["usage"].clone();
                 let reasoning = usage["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0);
                 if is_wrapped(&req.constraint) || reasoning > 0 {
@@ -562,17 +569,23 @@ impl HttpBackend {
             None => {}
         }
         let text = unwrap_structured(&truncate_at_stop(&text, req), &req.constraint);
+        check_choice(&text, &req.constraint)?;
         Ok(json!({"choices": [{"text": text}], "usage": usage}))
     }
 
-    /// POST with retries: 408, 429 and 5xx responses and connection errors are
-    /// retried up to `max_retries` times with exponential backoff and jitter,
-    /// honouring `retry-after` / `retry-after-ms` and `x-should-retry`.
+    /// POST with retries: 408, 409, 429 and 5xx responses and connection errors
+    /// are retried up to `max_retries` times (and within `deadline`) with
+    /// exponential backoff and jitter, honouring `retry-after` /
+    /// `retry-after-ms`; `x-should-retry: true|false` overrides the status rule.
     fn post(&mut self, path: &str, body: &Json) -> Result<Json, String> {
         let url = format!("{}{}", self.endpoint, path);
+        let start = std::time::Instant::now();
         let mut attempt: u32 = 0;
         loop {
-            let mut r = self.agent.post(&url);
+            // Each attempt gets `timeout`, clipped to what is left of the overall deadline.
+            let left = self.opts.deadline.map(|d| d.saturating_sub(start.elapsed()));
+            let limit = left.map_or(self.opts.timeout, |l| l.min(self.opts.timeout)).max(Duration::from_millis(1));
+            let mut r = self.agent.post(&url).config().timeout_global(Some(limit)).build();
             match self.dialect {
                 Dialect::Anthropic => {
                     r = r.header("anthropic-version", ANTHROPIC_VERSION);
@@ -592,19 +605,26 @@ impl HttpBackend {
                     let status = resp.status();
                     let hdr = |n: &str| resp.headers().get(n).and_then(|h| h.to_str().ok()).map(str::to_string);
                     let hint = retry_after(hdr("retry-after-ms").as_deref(), hdr("retry-after").as_deref());
-                    let veto = hdr("x-should-retry").map(|v| v == "false").unwrap_or(false);
+                    let should = hdr("x-should-retry").map(|v| v.trim().eq_ignore_ascii_case("true"));
                     let text = resp.body_mut().read_to_string().map_err(|e| format!("reading response: {e}"))?;
                     if status.is_success() {
                         return serde_json::from_str(&text).map_err(|e| format!("invalid JSON from server: {e}"));
                     }
                     let code = status.as_u16();
-                    ((code == 408 || code == 429 || code >= 500) && !veto, hint, format!("server returned {status}: {}", text.chars().take(400).collect::<String>()))
+                    let default = code == 408 || code == 409 || code == 429 || code >= 500;
+                    (should.unwrap_or(default), hint, format!("server returned {status}: {}", text.chars().take(400).collect::<String>()))
                 }
             };
             if !retryable || attempt >= self.opts.max_retries {
                 return Err(if attempt > 0 { format!("{err} (gave up after {attempt} retries)") } else { err });
             }
-            std::thread::sleep(hint.unwrap_or_else(|| backoff(self.opts.retry_base, attempt)));
+            let wait = hint.unwrap_or_else(|| backoff(self.opts.retry_base, attempt));
+            if let Some(d) = self.opts.deadline {
+                if start.elapsed() + wait >= d {
+                    return Err(format!("{err} (request deadline of {:.1}s reached after {attempt} retries)", d.as_secs_f64()));
+                }
+            }
+            std::thread::sleep(wait);
             attempt += 1;
             self.retries += 1;
         }
@@ -645,6 +665,22 @@ fn unwrap_structured(text: &str, c: &GenConstraint) -> String {
         },
         _ => text.to_string(),
     }
+}
+
+/// Fail closed when a hosted model answers a `choice[...]` with anything
+/// other than one of the declared options.
+#[cfg(feature = "http")]
+fn check_choice(text: &str, c: &GenConstraint) -> Result<(), String> {
+    let GenConstraint::Choice(opts) = c else { return Ok(()) };
+    let answer = match serde_json::from_str::<Json>(text.trim()) {
+        Ok(Json::String(s)) => s,
+        _ => text.trim().to_string(),
+    };
+    if opts.contains(&answer) {
+        return Ok(());
+    }
+    let shown: String = answer.chars().take(80).collect();
+    Err(format!("model answered `{shown}`, expected one of: {}", opts.join(", ")))
 }
 
 #[cfg(feature = "http")]

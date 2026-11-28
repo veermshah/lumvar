@@ -370,7 +370,8 @@ fn main() { print(ask("hi")) }
     let s = veer_syntax::Source::new("t.veer", src);
     let p = veer_plan::plan_fn(&prog, &ck, &s, "ask").unwrap();
     assert!(p.diags.iter().all(|d| !d.is_error()), "KV budget skipped, prefill budget within bounds");
-    let why = p.kv_budget_skipped.as_deref().unwrap();
+    assert!(p.kv_budget_skipped);
+    let why = p.kv_budget_note.as_deref().unwrap();
     assert!(why.contains("`claude`"), "{why}");
     assert!(p.render().contains("KV budget not checked"));
 
@@ -385,4 +386,150 @@ fn main() { print(ask("hi")) }
 fn main() {}"#;
     let Err(errs) = veer_types::frontend(partial) else { panic!("partial geometry is rejected") };
     assert!(errs.iter().any(|d| d.code == "V0118"));
+}
+
+fn codes(src: &str) -> Vec<&'static str> {
+    match veer_types::frontend(src) {
+        Ok((_, _, w)) => w.iter().map(|d| d.code).collect(),
+        Err(e) => e.iter().map(|d| d.code).collect(),
+    }
+}
+
+#[test]
+fn a_field_block_without_geometry_is_still_v0118_unless_hosted_true() {
+    assert!(codes("model m = \"x\" {}\nfn main() {}").contains(&"V0118"));
+    assert!(codes("model m = \"x\" { max_ctx: 100 }\nfn main() {}").contains(&"V0118"));
+    assert!(codes("model m = \"x\" { hosted: true, layers: 2 }\nfn main() {}").contains(&"V0118"));
+    // `hosted: true` allows max_ctx on a hosted model, and V0202 fires.
+    let src = "model m = \"claude-haiku-5-5\" { hosted: true, max_ctx: 10 }\nfn main() {\n  let c = open m ++ \"this text is longer than ten tokens\"\n  drop c\n}";
+    let (prog, ck, _) = veer_types::frontend(src).unwrap();
+    assert!(ck.models["m"].hosted);
+    assert_eq!(ck.models["m"].max_ctx, Some(10));
+    let p = veer_plan::plan_fn(&prog, &ck, &veer_syntax::Source::new("t.veer", src), "main").unwrap();
+    assert!(p.diags.iter().any(|d| d.code == "V0202"));
+}
+
+#[test]
+fn mixed_function_still_checks_kv_for_local_models() {
+    let src = r#"
+model claude = "claude-sonnet-5-5"
+model llama = "meta-llama/Llama-3.1-8B-Instruct" { layers: 32, kv_heads: 8, head_dim: 128 }
+@budget(kv = 1KiB)
+fn both(q: str<=40) -> str {
+  let (a, x) = gen open claude ++ q max 16
+  let (b, y) = gen open llama ++ q max 16
+  drop a, b
+  return x + y
+}
+fn main() { print(both("hi")) }
+"#;
+    let (prog, ck, _) = veer_types::frontend(src).unwrap();
+    let p = veer_plan::plan_fn(&prog, &ck, &veer_syntax::Source::new("t.veer", src), "both").unwrap();
+    assert!(!p.kv_budget_skipped);
+    assert!(p.diags.iter().any(|d| d.code == "V0200"), "the local model's KV still counts against the budget");
+    assert!(p.kv_budget_note.as_deref().unwrap().contains("covers only"));
+    // Within budget for the local model: no error, note still shown.
+    let roomy = src.replace("kv = 1KiB", "kv = 1GiB");
+    let (prog, ck, _) = veer_types::frontend(&roomy).unwrap();
+    let p = veer_plan::plan_fn(&prog, &ck, &veer_syntax::Source::new("t.veer", &roomy), "both").unwrap();
+    assert!(p.diags.iter().all(|d| !d.is_error()));
+    assert!(p.peak_kv_bytes > 0.0);
+}
+
+const CHOICE: &str = r#"
+model m = "org/model-1" { layers: 2, kv_heads: 2, head_dim: 16 }
+fn main() {
+  let (c, z) = gen open m ++ "Q: ok?" max 4 as choice["yes", "no"]
+  print(z)
+  drop c
+}
+"#;
+
+#[test]
+fn off_script_choice_fails_closed_on_both_hosted_dialects() {
+    let (r, _, _) = run(CHOICE, Dialect::OpenAiChat, None, fast(), vec![chat(r#"{"value": "maybe"}"#, 5, 4, 0)]);
+    let e = r.unwrap_err();
+    assert!(e.contains("model answered `maybe`") && e.contains("yes, no"), "{e}");
+    // Not even valid JSON: still rejected, never stored raw.
+    let (r, _, _) = run(CHOICE, Dialect::OpenAiChat, None, fast(), vec![chat("sure thing", 5, 4, 0)]);
+    assert!(r.unwrap_err().contains("model answered `sure thing`"));
+    let (r, _, _) = run(CHOICE, Dialect::Anthropic, Some("k"), fast(), vec![msg(r#"{"value": "maybe"}"#, json!({"input_tokens": 5, "output_tokens": 6}))]);
+    assert!(r.unwrap_err().contains("model answered `maybe`"));
+}
+
+#[test]
+fn str_bounds_and_gen_budgets_are_enforced_on_hosted_output() {
+    // why: str<=40 gets 50 bytes.
+    let long = "x".repeat(50);
+    let src = r#"
+model m = "org/model-1" { layers: 2, kv_heads: 2, head_dim: 16 }
+schema Ans { ok: bool, why: str<=40 }
+fn main() {
+  let (c, y) = gen open m ++ "Q" max 64 as json<Ans>
+  print(y.why)
+  drop c
+}
+"#;
+    let body = format!(r#"{{"ok": true, "why": "{long}"}}"#);
+    let (r, _, _) = run(src, Dialect::Anthropic, Some("k"), fast(), vec![msg(&body, json!({"input_tokens": 5, "output_tokens": 30}))]);
+    assert!(r.unwrap_err().contains("str<=40"));
+    // The provider reports more output tokens than the gen allows.
+    let (r, _, _) = run(ONE_GEN, Dialect::OpenAiChat, None, fast(), vec![chat("hey", 5, 20, 0)]);
+    assert!(r.unwrap_err().contains("over the gen budget of 8"));
+    // Thinking hides the visible token count, so the byte measure applies.
+    let reply = ok(json!({"content": [{"type": "thinking", "thinking": "", "signature": "s"}, {"type": "text", "text": "a much longer answer"}], "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 300}}));
+    let opts = HttpOptions { reasoning_headroom: 1024, ..fast() };
+    let (r, _, _) = run(ONE_GEN, Dialect::Anthropic, Some("k"), opts, vec![reply]);
+    assert!(r.unwrap_err().contains("over the gen budget of 8"));
+}
+
+#[test]
+fn stop_and_temperature_are_only_sent_where_accepted() {
+    let src = r#"
+model m = "org/model-1" { layers: 2, kv_heads: 2, head_dim: 16 }
+schema Ans { ok: bool }
+fn main() {
+  let (c, x) = gen open m ++ "Q:" max 16 stop "\n"
+  let (c, y) = gen c max 16 as json<Ans>
+  print(x, y.ok)
+  drop c
+}
+"#;
+    let opts = HttpOptions { temperature: None, ..fast() };
+    let (r, seen, _) = run(src, Dialect::OpenAiChat, None, opts, vec![chat("one\ntwo", 5, 3, 0), chat(r#"{"ok": true}"#, 5, 4, 0)]);
+    assert_eq!(r.unwrap(), vec!["one true".to_string()], "stop applied client-side");
+    for q in &seen {
+        assert!(q.body.get("temperature").is_none() && q.body.get("stop").is_none(), "{}", q.body);
+    }
+    let src = src.replace("stop \"\\n\"", "stop \"END\"");
+    let (r, seen, _) = run(&src, Dialect::Anthropic, Some("k"), fast(), vec![msg("one", json!({"input_tokens": 5, "output_tokens": 1})), msg(r#"{"ok": true}"#, json!({"input_tokens": 5, "output_tokens": 4}))]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(seen[0].body["stop_sequences"], json!(["END"]));
+    assert!(seen[1].body.get("stop_sequences").is_none(), "no stop sequences with a JSON constraint");
+}
+
+#[test]
+fn retries_409_and_honours_x_should_retry_true() {
+    let (r, seen, s) = run(
+        ONE_GEN,
+        Dialect::OpenAiChat,
+        None,
+        fast(),
+        vec![Reply::Json(409, vec![], json!({})), Reply::Json(400, vec![("x-should-retry", "true")], json!({})), chat("hey", 5, 1, 0)],
+    );
+    assert_eq!(r.unwrap(), vec!["hey".to_string()]);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(s.retries, Some(2));
+}
+
+#[test]
+fn request_deadline_bounds_total_retry_time() {
+    let opts = HttpOptions { deadline: Some(Duration::from_millis(300)), max_retries: 10, ..fast() };
+    let replies = (0..3).map(|_| Reply::Json(429, vec![("retry-after", "1")], json!({}))).collect();
+    let t = std::time::Instant::now();
+    let (r, seen, _) = run(ONE_GEN, Dialect::OpenAiChat, None, opts, replies);
+    let e = r.unwrap_err();
+    assert!(e.contains("request deadline"), "{e}");
+    assert_eq!(seen.len(), 1, "a 1 s retry-after does not fit a 0.3 s deadline");
+    assert!(t.elapsed() < Duration::from_secs(1));
 }

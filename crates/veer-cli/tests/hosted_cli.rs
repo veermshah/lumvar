@@ -79,6 +79,7 @@ fn run_engine_anthropic_with_stats() {
     assert!(headers.iter().any(|h| h == "x-api-key: sk-ant-test"));
     assert_eq!(body["model"], "claude-haiku-5-5");
     assert_eq!(body["output_config"]["effort"], "low");
+    assert_eq!(body["max_tokens"], 8 + 16 + 1024, "gen max, choice wrapper, default reasoning headroom");
     assert_eq!(body["system"][0]["text"], "You label support tickets.");
     let _ = std::fs::remove_file(file);
 }

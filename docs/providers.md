@@ -26,7 +26,8 @@ memory in bytes:
 model llama = "meta-llama/Llama-3.1-8B-Instruct" { layers: 32, kv_heads: 8, head_dim: 128, kv: fp8_e4m3 }
 ```
 
-A hosted API does not publish its geometry, so you may omit it entirely:
+A hosted API does not publish its geometry. Declare it with no field block,
+or with `hosted: true` when you want to state its context window:
 
 ```veer
 model claude = "claude-sonnet-5-5"
@@ -43,9 +44,21 @@ fn triage(ticket: str<=2000) -> str {
 fn main() { print(triage("I was charged twice this month.")) }
 ```
 
-Token bounds (context length, prefill, decode, `max_ctx`, `@budget(prefill = …)`)
-are still proven. A `@budget(kv = …)` cannot be, because KV bytes are not
-modeled, so the planner skips it and says so:
+```veer
+model claude = "claude-sonnet-5-5" { hosted: true, max_ctx: 1000000 }
+fn main() {
+  let (c, a) = gen open claude ++ "Say hi." max 16
+  drop c
+  print(a)
+}
+```
+
+Token bounds (context length, prefill, decode, `max_ctx` (V0202),
+`@budget(prefill = …)`) are still proven. KV bytes of a hosted model are not
+modeled, so a `@budget(kv = …)` covers only the models with declared geometry:
+a function that mixes a local and a hosted model is still checked (V0200) for
+the local one, with a note naming the hosted one. When every model the
+function uses is hosted, the planner skips the KV budget and says so:
 
 ```text
 $ veer plan triage.veer --entry triage
@@ -56,8 +69,10 @@ plan for `triage`
   ...
 ```
 
-Declaring only some of `layers`, `kv_heads` and `head_dim` is still an error
-(V0118), so a typo cannot silently turn a local model into a hosted one.
+A field block without the full geometry (`{}`, `{ layers: 2 }`,
+`{ max_ctx: 8192 }`) is still an error (V0118), as is geometry on a
+`hosted: true` model, so a typo cannot silently turn a local model into a
+hosted one.
 
 The model id in the declaration is sent to the provider. Override it per run
 with `--model`, for example to try the same program on a cheaper model.
@@ -81,16 +96,23 @@ How a program maps onto the Messages API:
 - **`choice[...]` and `as json<T>` use structured outputs** (`output_config.format`
   with a JSON schema), not forced tool calls, which current Claude models
   reject. Scalars, lists and choices are wrapped as `{"value": ...}` because
-  the API wants an object at the root; the runtime unwraps them and checks
-  the choice against the declared options exactly as for local engines. The
-  provider limit is raised by 16 tokens to fit the wrapper, and only the
-  unwrapped value enters the context.
+  the API wants an object at the root, and unwrapped on return. The provider
+  limit is raised by 16 tokens to fit the wrapper, and only the unwrapped
+  value enters the context.
+- **Fail closed.** A `choice` answer that is not one of the declared options
+  is a runtime error (`model answered X, expected one of ...`), never a value.
+  `str<=N` fields in `json<T>` are checked after parsing (the API cannot
+  enforce string lengths), and any output longer than the `gen`'s `max` is
+  rejected before it enters the context.
 - **Thinking.** Current Claude models think before answering, and thinking
   tokens count against `max_tokens`. Lumvar sends `output_config.effort` (default
-  `low`, set it with `--effort`). If a short `gen` runs out of tokens before
-  writing text, the run stops with an error that says so; give thinking room
-  with `--reasoning-headroom N`, which adds N tokens to the provider limit of
-  every `gen`. Thinking text is never added to the context.
+  `low`, set it with `--effort`) and adds `--reasoning-headroom` tokens
+  (default 1024 for Anthropic) to the provider limit of every `gen`. If a
+  `gen` still runs out before writing text, the run stops with an error that
+  says so. Thinking text is never added to the context. When a reply contains
+  thinking, the provider's output count includes it, so the visible text is
+  measured in bytes against the `gen`'s `max`; give free-text gens a `max`
+  that fits their answer in bytes.
 - **Sampling.** API version `2026-10-21` (sent as `anthropic-version`) does not
   accept `temperature`, so `--temperature` is ignored for Anthropic with a note.
 - **Refusals** (`stop_reason: "refusal"`) are runtime errors, never treated as output.
@@ -112,8 +134,12 @@ veer run triage.veer --engine http --dialect openai-chat --endpoint https://api.
   `json_schema`; choices are a string `enum`, wrapped and unwrapped as above.
 - The output limit is sent as `max_completion_tokens`. Reasoning models count
   reasoning tokens against it: use `--reasoning-headroom` and `--effort`
-  (sent as `reasoning_effort`). Some reasoning models accept only the default
-  temperature; pass `--temperature 1` for those.
+  (sent as `reasoning_effort`).
+- `temperature` is sent only when you pass `--temperature`, and `stop` is
+  never sent (it is applied to the reply client-side), because reasoning
+  models reject both.
+- Off-script choices, `str<=N` overruns and over-budget output fail closed,
+  as for Anthropic.
 - The key is sent as `Authorization: Bearer $OPENAI_API_KEY` when set.
 
 The same dialect works for any server that implements `/v1/chat/completions`,
@@ -147,17 +173,20 @@ Set `VEER_API_KEY` if your server expects a bearer token.
 |---|---|---|
 | `--endpoint URL` | `http://localhost:8080` (`https://api.anthropic.com` for `--engine anthropic`) | base URL; the API path is appended |
 | `--model ID` | the declaration's id | model id sent to the provider |
-| `--temperature T` | `0` | sampling temperature (not sent to Anthropic) |
+| `--temperature T` | `0` for completion dialects, unset for `openai-chat` | sampling temperature (never sent to Anthropic) |
 | `--timeout SECS` | `120` | limit for one request attempt |
-| `--max-retries N` | `3` | retries after HTTP 408, 429, 5xx or a connection error |
+| `--max-retries N` | `3` | retries after HTTP 408, 409, 429, 5xx or a connection error |
+| `--request-deadline SECS` | none | overall limit for one `gen`, across attempts and backoff |
 | `--effort LEVEL` | `low` for Anthropic, unset otherwise | Anthropic `output_config.effort`, OpenAI `reasoning_effort` |
-| `--reasoning-headroom N` | `0` | extra output tokens per `gen` for thinking |
+| `--reasoning-headroom N` | `1024` for Anthropic, `0` otherwise | extra output tokens per `gen` for thinking |
 
 Retries use exponential backoff with jitter (starting near 0.5 s, doubling,
 capped at 30 s). A `retry-after` or `retry-after-ms` header from the provider
-replaces the computed delay (capped at 60 s), and `x-should-retry: false`
-stops retrying. Other 4xx errors fail at once. A failed run exits with code 3
-and names the last status and how many retries were spent.
+replaces the computed delay (capped at 60 s). `x-should-retry: true` or
+`false` overrides the status rule. Other 4xx errors fail at once. With
+`--request-deadline`, each attempt's timeout is clipped to the time left, and
+no retry starts that would end past the deadline. A failed run exits with
+code 3 and names the last status and how many retries were spent.
 
 ## Reading `--stats`
 

@@ -355,6 +355,8 @@ impl<'a> Checker<'a> {
             hosted: false,
         };
         let mut have = HashSet::new();
+        // A hosted API model: `model m = "id"` with no block, or `{ hosted: true, ... }`.
+        info.hosted = !m.has_block;
         for (k, v) in &m.fields {
             have.insert(k.name.as_str());
             match (k.name.as_str(), v) {
@@ -363,6 +365,7 @@ impl<'a> Checker<'a> {
                 ("head_dim", ModelVal::Int(n, _)) => info.head_dim = *n,
                 ("block", ModelVal::Int(n, _)) if *n > 0 => info.block = *n,
                 ("max_ctx", ModelVal::Int(n, _)) => info.max_ctx = Some(*n),
+                ("hosted", ModelVal::Ident(id)) if id.name == "true" || id.name == "false" => info.hosted = id.name == "true",
                 ("kv", ModelVal::Ident(id)) => match Format::parse(&id.name) {
                     Some(f) => info.kv_fmt = f,
                     None => self.err("V0303", id.span, format!("unknown KV format `{}`", id.name)),
@@ -371,8 +374,11 @@ impl<'a> Checker<'a> {
             }
         }
         let geom = ["layers", "kv_heads", "head_dim"];
-        // Omitting all three declares a hosted API model with unknown KV geometry.
-        info.hosted = geom.iter().all(|g| !have.contains(g));
+        if info.hosted {
+            for g in geom.iter().filter(|g| have.contains(*g)) {
+                self.err("V0118", m.name.span, format!("hosted model `{}` cannot declare `{g}`: its KV geometry is unknown", m.name.name));
+            }
+        }
         for req in geom {
             if !info.hosted && !have.contains(req) {
                 self.err("V0118", m.name.span, format!("model `{}` is missing `{req}`", m.name.name));

@@ -126,9 +126,13 @@ pub struct Plan {
     pub decode_tokens: u64,
     pub budget_kv_bytes: Option<u64>,
     pub budget_prefill: Option<u64>,
-    /// Why a declared KV-byte budget was not checked (hosted models).
+    /// True when a declared KV-byte budget could not be checked because
+    /// every model the function uses is hosted (no KV geometry).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kv_budget_skipped: bool,
+    /// How hosted models affected the KV budget check, if they did.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub kv_budget_skipped: Option<String>,
+    pub kv_budget_note: Option<String>,
     pub models: Vec<ModelSummary>,
     pub forks: Vec<ForkShare>,
     pub splices: Vec<SpliceCost>,
@@ -250,15 +254,26 @@ pub fn plan_fn(prog: &Program, ck: &Checked, src: &Source, name: &str) -> Option
     live.sort_by(|a, b| a.var.cmp(&b.var));
     p.live_at_peak = live;
 
-    // Budgets. KV bytes are unknowable for hosted models declared without
-    // geometry: their token budgets still hold, the byte budget is skipped.
-    let mut hosted: Vec<&str> = ck.models.values().filter(|m| m.hosted && (p.longest.contains_key(&m.name) || ck.prefixes.values().any(|x| x.model == m.name))).map(|m| m.name.as_str()).collect();
-    hosted.sort();
-    let kv_budget_skipped = match (info.budget.kv_bytes, hosted.is_empty()) {
-        (Some(_), false) => Some(format!("hosted model{} {} declare{} no KV geometry (layers, kv_heads, head_dim), so KV bytes are not modeled; token budgets still apply", if hosted.len() > 1 { "s" } else { "" }, hosted.iter().map(|h| format!("`{h}`")).collect::<Vec<_>>().join(", "), if hosted.len() > 1 { "" } else { "s" })),
+    // Budgets. Hosted models declared without geometry hold no modeled KV
+    // (0 bytes per token), so the peak covers only models with geometry: the
+    // KV budget is checked against those, and skipped when every model the
+    // function uses is hosted. Token budgets apply to all models.
+    let used: BTreeSet<&str> = p.segs.values().map(|s| s.model.as_str()).chain(p.longest.keys().map(String::as_str)).collect();
+    let hosted: Vec<&str> = used.iter().copied().filter(|m| ck.models[*m].hosted).collect();
+    let kv_budget_skipped = info.budget.kv_bytes.is_some() && !hosted.is_empty() && hosted.len() == used.len();
+    let kv_budget_note = match (info.budget.kv_bytes, hosted.is_empty()) {
+        (Some(_), false) => {
+            let names = hosted.iter().map(|h| format!("`{h}`")).collect::<Vec<_>>().join(", ");
+            let (s, v) = if hosted.len() > 1 { ("s", "") } else { ("", "s") };
+            Some(if kv_budget_skipped {
+                format!("KV budget not checked: hosted model{s} {names} declare{v} no KV geometry (layers, kv_heads, head_dim), so KV bytes are not modeled; token budgets still apply")
+            } else {
+                format!("KV budget covers only models with declared geometry; hosted model{s} {names} {} not counted", if hosted.len() > 1 { "are" } else { "is" })
+            })
+        }
         _ => None,
     };
-    if let (Some(b), None) = (info.budget.kv_bytes, &kv_budget_skipped) {
+    if let (Some(b), false) = (info.budget.kv_bytes, kv_budget_skipped) {
         if p.peak > b as f64 {
             let live: Vec<String> = p.live_at_peak.iter().map(|l| format!("{} ({} tokens)", l.var, l.tokens)).collect();
             let mut d = Diagnostic::error("V0200", f.name.span, format!("worst-case KV memory {} exceeds the budget of {}", human_bytes(p.peak), human_bytes(b as f64)));
@@ -322,6 +337,7 @@ pub fn plan_fn(prog: &Program, ck: &Checked, src: &Source, name: &str) -> Option
         budget_kv_bytes: info.budget.kv_bytes,
         budget_prefill: info.budget.prefill,
         kv_budget_skipped,
+        kv_budget_note,
         models,
         forks,
         splices,
@@ -1101,13 +1117,13 @@ impl Plan {
             );
         }
         let budget = match self.budget_kv_bytes {
-            Some(b) if self.kv_budget_skipped.is_some() => format!("  (budget {} skipped)", human_bytes(b as f64)),
+            Some(b) if self.kv_budget_skipped => format!("  (budget {} skipped)", human_bytes(b as f64)),
             Some(b) => format!("  (budget {} {})", human_bytes(b as f64), if self.peak_kv_bytes <= b as f64 { "✓" } else { "✗ EXCEEDED" }),
             None => String::new(),
         };
         let _ = writeln!(o, "  peak KV memory    {}{}{}", human_bytes(self.peak_kv_bytes), budget, self.peak_line.map(|l| format!("  at line {l}")).unwrap_or_default());
-        if let Some(why) = &self.kv_budget_skipped {
-            let _ = writeln!(o, "  note: KV budget not checked: {why}");
+        if let Some(why) = &self.kv_budget_note {
+            let _ = writeln!(o, "  note: {why}");
         }
         if !self.live_at_peak.is_empty() {
             let live: Vec<String> = self
