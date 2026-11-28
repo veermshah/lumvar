@@ -33,9 +33,17 @@ pub fn diag_json(d: &Diagnostic, src: &Source) -> Json {
             json!({"line": l + 1, "column": c + 1, "message": m})
         }).collect::<Vec<_>>(),
         "notes": d.notes,
+        "path": d.path.iter().enumerate().map(|(i, (sp, w))| step_json(src, i, *sp, w)).collect::<Vec<_>>(),
+        "help": d.help,
         "explain": info.map(|i| i.explanation),
         "docs": format!("{DOCS}/errors/{}/", d.code.to_lowercase()),
     })
+}
+
+/// One numbered step of an exploit path.
+fn step_json(src: &Source, i: usize, span: lumvar_syntax::Span, what: &str) -> Json {
+    let (l, c) = src.line_col(span.start);
+    json!({"step": i + 1, "message": what, "file": src.name, "line": l + 1, "col": c + 1})
 }
 
 fn diags_json(diags: &[Diagnostic], src: &Source) -> Vec<Json> {
@@ -111,6 +119,7 @@ pub fn audit_json(src: &Source, entry: Option<&str>, pol: &PolicyInfo) -> Result
                     "tool": s.tool, "line": line(s.span), "privileged": s.privileged, "egress": s.egress,
                     "decided_by": label_json(s.pc), "ok": s.ok,
                     "args": s.args.iter().map(|(n, l)| json!({"name": n, "label": label_json(*l)})).collect::<Vec<_>>(),
+                    "path": s.path.iter().enumerate().map(|(i, p)| step_json(src, i, p.span, &p.what)).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
                 "casts": f.casts.iter().map(|c| json!({"kind": c.kind, "line": line(c.span), "options": c.options, "bits": c.bits, "times": c.times})).collect::<Vec<_>>(),
                 "endorsed_bits": f.endorsed_bits,
@@ -120,8 +129,20 @@ pub fn audit_json(src: &Source, entry: Option<&str>, pol: &PolicyInfo) -> Result
             })
         })
         .collect();
+    let details: Vec<Json> = flow_diags
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| {
+            let (l, c) = src.line_col(d.span.start);
+            json!({
+                "code": d.code, "message": d.message, "file": src.name, "line": l + 1, "col": c + 1,
+                "path": d.path.iter().enumerate().map(|(i, (sp, w))| step_json(src, i, *sp, w)).collect::<Vec<_>>(),
+                "help": d.help,
+            })
+        })
+        .collect();
     Ok((
-        json!({"file": src.name, "ok": errors == 0, "violations": errors, "policy": policy_json(pol, &report.tools), "functions": v, "diagnostics": diags_json(&flow_diags, src)}),
+        json!({"file": src.name, "ok": errors == 0, "violations": errors, "violation_details": details, "policy": policy_json(pol, &report.tools), "functions": v, "diagnostics": diags_json(&flow_diags, src)}),
         errors,
     ))
 }

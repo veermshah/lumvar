@@ -536,6 +536,9 @@ fn audit(file: &Path, entry: Option<&str>, json: bool, policy: &PolicyArgs) -> R
                 };
                 let args: Vec<String> = s.args.iter().map(|(n, l)| format!("{n}={}", l.describe())).collect();
                 println!("  {} sink    line {:<4} {:<16} {kind}; decided by {}; {}", if s.ok { "✓" } else { "✗" }, line(s.span), s.tool, s.pc.describe(), args.join(", "));
+                for (i, p) in s.path.iter().enumerate() {
+                    println!("              {}. line {:<4} {}", i + 1, line(p.span), p.what);
+                }
             }
             for c in &f.casts {
                 match c.kind {

@@ -152,6 +152,84 @@ fn main
 `lumvar audit --json` emits the same report for a CI gate; the exit code is 1 if
 any flow is unsafe.
 
+## Reading an error: the exploit path
+
+Every information-flow error shows the attack it prevents: where the
+untrusted (or secret) data enters, each step it takes, and the sink it
+reaches, as numbered steps. Then it suggests a fix that is valid Lumvar.
+
+```lumvar
+fn main() {
+  let page = fetch("https://example.com/meeting")
+  let (c, to) = gen open SYS ++ page ++ "\nWho should get the notes?" max 32
+  drop c
+  let r = send_email(to, "Meeting notes attached.")
+}
+```
+
+```text
+$ lumvar check tests/ui/flow_injected_recipient.lum
+error[L0400]: argument `to` of `send_email` may be controlled by untrusted data (`send_email` is privileged)
+   --> tests/ui/flow_injected_recipient.lum:11:22
+   |
+11 |   let r = send_email(to, "Meeting notes attached.")
+   |                      ^^ 6. it becomes argument `to` of `send_email`
+    = path: how the data gets here, step by step
+   ::: tests/ui/flow_injected_recipient.lum:8:14
+   |
+ 8 |   let page = fetch("https://example.com/meeting")
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 1. untrusted text enters here (`fetch`)
+   |       ^^^^ 2. it flows into `page`
+   ::: tests/ui/flow_injected_recipient.lum:9:33
+   |
+ 9 |   let (c, to) = gen open SYS ++ page ++ "\nWho should get the notes?" max 32
+   |                                 ^^^^ 3. it is appended to the context (`++`)
+   |                 ^^^ 4. the model reads it, so its reply depends on it (`gen`)
+   |           ^^ 5. it flows into `to`
+    = note: a prompt injection in that data could choose this value
+    = help: take `to` from trusted input (a literal, a constant, or an entry parameter), or quarantine the untrusted text and endorse one of a fixed set of values:
+              let (base, pick) = speculate base {
+                let (c, v) = gen base ++ untrusted_text ++ "to?" max 16 as choice["option_a", "option_b"]
+                rollback v
+              }
+              let r = send_email(endorse(pick), ...)
+    = help: run `lumvar explain L0400` for details
+
+1 error(s)
+```
+
+The steps the analysis records are: a tool call or `@untrusted` / `@secret`
+entry parameter (the source), `let` bindings and assignments, `++` appends,
+`gen`, `splice` (when later KV keeps the old span's taint), calls into and
+returns from functions, and `if` / `for` decisions. A path keeps at most 8
+steps and never repeats a location, so loops stay short and the analysis stays
+fast. A longer path keeps the source and the most recent steps, with one step
+in between that says how many were omitted (`2. ... 3 step(s) omitted`). The
+last step, the sink, labels the error's own snippet.
+
+The suggested fix depends on the error:
+
+| error | suggested fix |
+|---|---|
+| L0400 (untrusted argument) | take the value from trusted input, or quarantine the text in `speculate { ... rollback v }` and pass `endorse(pick)` of a `choice[...]` |
+| L0401 (untrusted branch) | decide on trusted data, or branch on `endorse(verdict)` of a quarantined `choice[...]` |
+| L0402 (secret to egress) | `declassify(x)` with a comment saying why, when `x` is trusted; otherwise keep the secret out of the context, or release `declassify(endorse(pick))` of a quarantined choice |
+| L0403 (secret branch) | decide on public data, or branch on a declassified (and, if untrusted, endorsed) condition |
+| L0404, L0405, L0407 | constrain to a `choice[...]`, endorse before branching, endorse before declassifying |
+
+The test suite compiles the suggested rewrites for L0400, L0401 and L0402
+(`crates/lumvar-types/tests/exploit_path.rs`), so the advice stays valid as the
+language changes.
+
+`lumvar audit` lists the same steps under each failing sink, and
+`lumvar audit --json` adds a `path` array to every sink (empty when it is
+safe) and a `violation_details` list with each error's code, location,
+`path` and `help`. A path step looks like:
+
+```json
+{ "step": 1, "message": "untrusted text enters here (`fetch`)", "file": "agent.lum", "line": 8, "col": 14 }
+```
+
 ## What is guaranteed, and what is not
 
 **Guarantee (tested).** For a program `lumvar check` accepts, the sequence of

@@ -229,6 +229,7 @@ fn mcp_server_speaks_json_rpc() {
     assert_eq!(replies[2]["result"]["structuredContent"]["ok"], true);
     assert_eq!(replies[3]["result"]["structuredContent"]["ok"], false, "{}", replies[3]);
     assert!(replies[3]["result"]["structuredContent"]["policy"]["files"].is_array(), "the MCP audit reports the policy like the CLI");
+    assert!(!replies[3]["result"]["structuredContent"]["violation_details"][0]["path"].as_array().unwrap().is_empty(), "the MCP audit carries the exploit path");
     let run = &replies[4]["result"]["structuredContent"];
     assert_eq!(run["ok"], true);
     assert!(!run["output"].as_array().unwrap().is_empty(), "print output is captured, not written to stdout");
@@ -496,4 +497,52 @@ fn explain_covers_policy_codes() {
         assert_eq!(code, 0, "{c}");
         assert!(out.len() > 80, "{c}: {out}");
     }
+}
+
+#[test]
+fn audit_shows_the_exploit_path() {
+    let (code, out, err) = lumvar(&["audit", "tests/ui/flow_injected_recipient.lum"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("1. line 8    untrusted text enters here (`fetch`)"), "{out}");
+    assert!(out.contains("it becomes argument `to` of `send_email`"), "{out}");
+    assert!(err.contains("= path:") && err.contains("= help:"), "{err}");
+    let (code, out, _) = lumvar(&["audit", "tests/ui/flow_injected_recipient.lum", "--json"]);
+    assert_eq!(code, 1);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let sink = &v["functions"][0]["sinks"][0];
+    assert_eq!(sink["ok"], false);
+    let path = sink["path"].as_array().unwrap();
+    assert!(path.len() >= 3, "{path:?}");
+    assert_eq!(path[0]["step"], 1);
+    assert_eq!(path[0]["line"], 8);
+    assert_eq!(path[0]["col"], 14);
+    assert_eq!(path[0]["file"], "tests/ui/flow_injected_recipient.lum");
+    let d = &v["violation_details"][0];
+    assert_eq!(d["code"], "L0400");
+    assert_eq!(d["path"].as_array().unwrap().len(), path.len());
+    // A certified program has no paths.
+    let (_, out, _) = lumvar(&["audit", "examples/inbox_agent.lum", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v["functions"][0]["sinks"].as_array().unwrap().iter().all(|s| s["path"].as_array().unwrap().is_empty()));
+    assert!(v["violation_details"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn unbounded_loop_has_a_dedicated_error() {
+    let (code, _, err) = lumvar(&["check", "tests/ui/unbounded_while.lum"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("[L0003]") && err.contains("for i in 0..MAX"), "{err}");
+    assert!(!err.contains("expected an expression"), "{err}");
+}
+
+#[test]
+fn variables_named_while_or_loop_still_parse() {
+    let dir = std::env::temp_dir().join(format!("lumvar-while-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("w.lum");
+    std::fs::write(&f, "fn f(x: int) -> int { return x }\nfn main() {\n  let while = 1\n  let loop = while + 1\n  print(f(while))\n  while + 1\n  print(loop)\n}\n").unwrap();
+    let (code, out, err) = lumvar(&["check", f.to_str().unwrap()]);
+    assert!(!err.contains("[L0003]"), "{err}");
+    assert_eq!(code, 0, "{out}\n{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
