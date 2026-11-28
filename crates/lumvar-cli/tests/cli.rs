@@ -721,7 +721,7 @@ fn audit_certificate_hashes_sources_and_lists_sinks() {
 /// that drives a second privileged call, and a raised budget so it still passes.
 fn baseline_fixture(name: &str) -> (PathBuf, PathBuf) {
     let dir = ci_scratch(name);
-    let text = std::fs::read_to_string(root().join("examples/inbox_agent.lum")).unwrap();
+    let text = std::fs::read_to_string(root().join("examples/inbox_agent.lum")).unwrap().replace("\r\n", "\n"); // CRLF on Windows checkouts
     let head = text.replace("endorse = 8bits", "endorse = 16bits").replace(
         "    if action == \"flag\" { let r = flag(id) }\n",
         "    if action == \"flag\" { let r = flag(id) }\n    let again = endorse(verdict)\n    if again == \"keep\" { let r2 = flag(id) }\n",
@@ -854,7 +854,7 @@ fn sarif_uris_are_relative_to_the_workspace_or_absolute_file_uris() {
 #[test]
 fn baseline_diff_ignores_moved_code_and_blames_the_inserted_call() {
     let dir = ci_scratch("baseline_shift");
-    let text = std::fs::read_to_string(root().join("examples/inbox_agent.lum")).unwrap();
+    let text = std::fs::read_to_string(root().join("examples/inbox_agent.lum")).unwrap().replace("\r\n", "\n"); // CRLF on Windows checkouts
     // Head: blank lines push everything down, and a new flag() call is inserted above the old ones.
     let head = text.replace("endorse = 8bits", "endorse = 16bits").replace(
         "    let action = endorse(verdict)\n",
