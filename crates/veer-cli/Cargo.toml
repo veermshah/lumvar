@@ -25,7 +25,9 @@ veer-plan.workspace = true
 veer-runtime = { workspace = true, features = ["http"] }
 veer-numerics.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

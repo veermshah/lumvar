@@ -8,8 +8,17 @@ use veer_syntax::diag::render_all;
 use veer_syntax::Source;
 use veer_types::Ty;
 
+mod report;
+use report::{Certificate, CastRecord, FnSummary, Reach, SinkRecord, SourceHash, ViolationRecord};
+
+const EXIT_CODES_HELP: &str = "Exit codes:
+  0  success: no errors, no violations (and, with --fail-on-new, nothing riskier than the baseline)
+  1  diagnostics: compile errors, information-flow violations, or new risk under --fail-on-new
+  2  usage or I/O error (bad arguments, unreadable file, malformed baseline)
+  3  runtime error while running a program (`veer run`)";
+
 #[derive(Parser)]
-#[command(name = "veer", version, about = "Veer: a language where LLM contexts are typed, linear values and the compiler proves KV-cache memory, cost, and numeric accuracy.")]
+#[command(name = "veer", version, about = "Veer: a language where LLM contexts are typed, linear values and the compiler proves KV-cache memory, cost, and numeric accuracy.", after_help = EXIT_CODES_HELP)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -21,10 +30,34 @@ enum EngineKind {
     Http,
 }
 
+/// Output format for `check` and `audit`.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Format {
+    /// Readable text (diagnostics on stderr).
+    Human,
+    /// One JSON document on stdout.
+    Json,
+    /// SARIF 2.1.0 for GitHub code scanning and other SARIF viewers.
+    Sarif,
+    /// Markdown for a pull request comment or job summary (audit only).
+    Markdown,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Type-check a program and run the static planner (budgets, context length, splice costs).
-    Check { file: PathBuf },
+    /// Type-check programs and run the static planner (budgets, context length, splice costs).
+    /// Accepts files and directories (searched recursively for `*.veer`).
+    #[command(after_help = EXIT_CODES_HELP)]
+    Check {
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum)]
+        format: Option<Format>,
+        /// Same as `--format json`.
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
+    },
     /// Print the static plan: peak KV memory, prefill/decode cost, sharing, splices, context DAG.
     Plan {
         file: PathBuf,
@@ -65,14 +98,26 @@ enum Cmd {
     Types { file: PathBuf },
     /// Security audit: which untrusted or secret data can reach which privileged or egress tools,
     /// and how many bits of untrusted influence `endorse` admits. Exits 1 on any violation.
+    /// Accepts files and directories (searched recursively for `*.veer`).
+    #[command(after_help = EXIT_CODES_HELP)]
     Audit {
-        file: PathBuf,
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
         /// Audit only this function (default: every function no other function calls).
         #[arg(long)]
         entry: Option<String>,
-        /// Emit JSON (for CI gates and dashboards).
-        #[arg(long)]
+        /// Output format. JSON includes a deterministic `certificate`.
+        #[arg(long, value_enum)]
+        format: Option<Format>,
+        /// Same as `--format json`.
+        #[arg(long, conflicts_with = "format")]
         json: bool,
+        /// A previous `veer audit --format json` output to compare against: report what got riskier.
+        #[arg(long, value_name = "FILE")]
+        baseline: Option<PathBuf>,
+        /// Exit 1 if anything got riskier than the baseline.
+        #[arg(long, requires = "baseline")]
+        fail_on_new: bool,
     },
     /// Explain a diagnostic code, e.g. `veer explain V0101`.
     Explain {
@@ -118,29 +163,7 @@ fn frontend(src: &Source) -> Result<(veer_syntax::ast::Program, veer_types::Chec
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.cmd {
-        Cmd::Check { file } => {
-            let src = load(&file)?;
-            let (prog, ck) = match frontend(&src) {
-                Ok(x) => x,
-                Err(c) => return Ok(c),
-            };
-            let (plans, diags) = plan_program(&prog, &ck, &src);
-            if !diags.is_empty() {
-                eprint!("{}", render_all(&diags, &src));
-            }
-            let errors = diags.iter().filter(|d| d.is_error()).count();
-            if errors > 0 {
-                eprintln!("\n{errors} error(s)");
-                return Ok(ExitCode::from(1));
-            }
-            let plans: Vec<_> = plans.into_iter().filter(|p| !p.trace.is_empty()).collect();
-            println!("ok: {} function(s) checked, {} planned", ck.fns.len(), plans.len());
-            for p in &plans {
-                let budget = p.budget_kv_bytes.map(|b| format!(" / budget {}", human_bytes(b as f64))).unwrap_or_default();
-                println!("  {:<16} peak KV ≤ {}{budget} · prefill ≤ {} tok · decode ≤ {} tok", p.entry, human_bytes(p.peak_kv_bytes), p.prefill_tokens, p.decode_tokens);
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::Check { paths, format, json } => check(&paths, pick_format(format, json)),
         Cmd::Plan { file, entry, json } => {
             let src = load(&file)?;
             let (prog, ck) = match frontend(&src) {
@@ -183,7 +206,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Audit { file, entry, json } => audit(&file, entry.as_deref(), json),
+        Cmd::Audit { paths, entry, format, json, baseline, fail_on_new } => audit(&paths, entry.as_deref(), pick_format(format, json), baseline.as_deref(), fail_on_new),
         Cmd::Explain { code, markdown_dir } => {
             if let Some(dir) = markdown_dir {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -336,101 +359,366 @@ fn label_json(l: veer_types::flow::Label) -> serde_json::Value {
     serde_json::json!({ "trusted": !l.untrusted, "public": !l.secret })
 }
 
-fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, String> {
-    use veer_types::flow::{analyze, fmt_bits};
-    let src = load(file)?;
-    // Type errors stop the audit; information-flow violations are part of its output.
-    let prog = match veer_syntax::parse(&src.text) {
-        Ok(p) => p,
-        Err(d) => {
-            eprint!("{}", render_all(&[d], &src));
-            return Ok(ExitCode::from(1));
-        }
-    };
-    let (ck, diags) = veer_types::check(&prog);
-    if diags.iter().any(|d| d.is_error()) {
-        eprint!("{}", render_all(&diags, &src));
-        return Ok(ExitCode::from(1));
-    }
-    let (report, flow_diags) = analyze(&prog, &ck);
-    let fns: Vec<_> = report.fns.iter().filter(|f| match entry {
-        Some(e) => f.name == e,
-        None => f.root,
-    }).collect();
-    if fns.is_empty() {
-        return Err(format!("no function `{}`", entry.unwrap_or("main")));
-    }
-    let line = |s: veer_syntax::Span| src.line_col(s.start).0 + 1;
-    let errors = flow_diags.iter().filter(|d| d.is_error()).count();
+
+fn pick_format(format: Option<Format>, json: bool) -> Format {
     if json {
-        let v: Vec<serde_json::Value> = fns
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "function": f.name,
-                    "sources": f.sources.iter().map(|s| serde_json::json!({"tool": s.tool, "line": line(s.span), "label": label_json(s.label)})).collect::<Vec<_>>(),
-                    "sinks": f.sinks.iter().map(|s| serde_json::json!({
-                        "tool": s.tool, "line": line(s.span), "privileged": s.privileged, "egress": s.egress,
-                        "decided_by": label_json(s.pc), "ok": s.ok,
-                        "args": s.args.iter().map(|(n, l)| serde_json::json!({"name": n, "label": label_json(*l)})).collect::<Vec<_>>(),
-                    })).collect::<Vec<_>>(),
-                    "casts": f.casts.iter().map(|c| serde_json::json!({"kind": c.kind, "line": line(c.span), "options": c.options, "bits": c.bits, "times": c.times})).collect::<Vec<_>>(),
-                    "endorsed_bits": f.endorsed_bits,
-                    "budget_bits": f.budget_bits,
-                    "ok": f.sinks.iter().all(|s| s.ok),
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"file": src.name, "violations": errors, "functions": v})).unwrap());
+        Format::Json
     } else {
-        println!("security audit: {}", src.name);
-        for f in &fns {
-            println!("\nfn {}", f.name);
-            if f.sources.is_empty() {
-                println!("  sources   none (no untrusted or secret tool output)");
-            }
-            for s in &f.sources {
-                println!("  source    line {:<4} {:<16} {}", line(s.span), s.tool, s.label.describe());
-            }
-            if f.sinks.is_empty() {
-                println!("  sinks     none (no @privileged or @egress tools called)");
-            }
-            for s in &f.sinks {
-                let kind = match (s.privileged, s.egress) {
-                    (true, true) => "privileged+egress",
-                    (true, false) => "privileged",
-                    _ => "egress",
-                };
-                let args: Vec<String> = s.args.iter().map(|(n, l)| format!("{n}={}", l.describe())).collect();
-                println!("  {} sink    line {:<4} {:<16} {kind}; decided by {}; {}", if s.ok { "✓" } else { "✗" }, line(s.span), s.tool, s.pc.describe(), args.join(", "));
-            }
-            for c in &f.casts {
-                match c.kind {
-                    "endorse" => println!(
-                        "  endorse   line {:<4} {} value(s), {} bit(s) x {} run(s)",
-                        line(c.span),
-                        c.options.map(|o| o.to_string()).unwrap_or_else(|| "unbounded".into()),
-                        fmt_bits(c.bits),
-                        c.times
-                    ),
-                    _ => println!("  declassify line {}", line(c.span)),
+        format.unwrap_or(Format::Human)
+    }
+}
+
+/// The name a file is reported under: the path as given, with `./` removed and `/` separators,
+/// so the same tree audited from the same directory always yields the same names.
+fn display_name(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let mut s = s.as_str();
+    while let Some(r) = s.strip_prefix("./") {
+        s = r;
+    }
+    s.to_string()
+}
+
+/// Expand files and directories into a sorted, de-duplicated list of `*.veer` files.
+/// Directory walks skip hidden directories, `target`, and `node_modules`.
+fn collect_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| format!("cannot read directory {}: {e}", dir.display()))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if p.is_dir() {
+                if name.starts_with('.') || name == "target" || name == "node_modules" {
+                    continue;
                 }
-            }
-            let ok = f.sinks.iter().all(|s| s.ok);
-            let budget = f.budget_bits.map(|b| format!(" (budget {b})")).unwrap_or_default();
-            if ok {
-                if f.endorsed_bits > 0.0 {
-                    println!("  verdict   untrusted data steers privileged actions only through {} endorsed bit(s){budget}; no secret data reaches egress", fmt_bits(f.endorsed_bits));
-                } else {
-                    println!("  verdict   no untrusted data can influence a privileged action, and no secret data reaches egress");
-                }
-            } else {
-                println!("  verdict   VIOLATIONS (see below)");
+                walk(&p, out)?;
+            } else if p.extension().map(|e| e == "veer").unwrap_or(false) {
+                out.push(p);
             }
         }
-        if !flow_diags.is_empty() {
-            eprint!("\n{}", render_all(&flow_diags, &src));
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            let before = out.len();
+            walk(p, &mut out)?;
+            if out.len() == before {
+                return Err(format!("no .veer files under {}", p.display()));
+            }
+        } else if p.exists() {
+            out.push(p.clone());
+        } else {
+            return Err(format!("cannot read {}: no such file or directory", p.display()));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(display_name(p)));
+    Ok(out)
+}
+
+fn load_all(paths: &[PathBuf]) -> Result<Vec<Source>, String> {
+    collect_files(paths)?
+        .iter()
+        .map(|p| {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            Ok(Source::new(display_name(p), text))
+        })
+        .collect()
+}
+
+fn print_json(v: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap());
+}
+
+struct Checked1 {
+    src: Source,
+    diags: Vec<veer_syntax::Diagnostic>,
+    fns: usize,
+    plans: Vec<veer_plan::Plan>,
+}
+
+fn check(paths: &[PathBuf], format: Format) -> Result<ExitCode, String> {
+    if format == Format::Markdown {
+        return Err("`--format markdown` is only supported by `veer audit`".into());
+    }
+    let srcs = load_all(paths)?;
+    let many = srcs.len() > 1;
+    let results: Vec<Checked1> = srcs
+        .into_iter()
+        .map(|src| match veer_types::frontend(&src.text) {
+            Ok((prog, ck, warns)) => {
+                let (plans, mut diags) = plan_program(&prog, &ck, &src);
+                let mut all = warns;
+                all.append(&mut diags);
+                let plans = plans.into_iter().filter(|p| !p.trace.is_empty()).collect();
+                Checked1 { src, diags: all, fns: ck.fns.len(), plans }
+            }
+            Err(diags) => Checked1 { src, diags, fns: 0, plans: vec![] },
+        })
+        .collect();
+    let errors: usize = results.iter().map(|r| r.diags.iter().filter(|d| d.is_error()).count()).sum();
+    let warnings: usize = results.iter().map(|r| r.diags.iter().filter(|d| !d.is_error()).count()).sum();
+    let records: Vec<_> = results.iter().flat_map(|r| r.diags.iter().map(|d| d.to_record(&r.src))).collect();
+    match format {
+        Format::Json => print_json(&serde_json::json!({
+            "tool": report::tool_json(),
+            "ok": errors == 0,
+            "errors": errors,
+            "warnings": warnings,
+            "files": results.iter().map(|r| serde_json::json!({
+                "file": r.src.name,
+                "ok": !r.diags.iter().any(|d| d.is_error()),
+                "functions": r.fns,
+                "plans": r.plans.iter().map(|p| serde_json::json!({
+                    "entry": p.entry, "peak_kv_bytes": p.peak_kv_bytes, "budget_kv_bytes": p.budget_kv_bytes,
+                    "prefill_tokens": p.prefill_tokens, "decode_tokens": p.decode_tokens,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "diagnostics": records,
+        })),
+        Format::Sarif => print_json(&report::sarif(&records)),
+        _ => {
+            for r in &results {
+                let file_errors = r.diags.iter().filter(|d| d.is_error()).count();
+                if !r.diags.is_empty() {
+                    eprint!("{}", render_all(&r.diags, &r.src));
+                }
+                if file_errors > 0 {
+                    if !many {
+                        eprintln!("\n{file_errors} error(s)");
+                    }
+                    continue;
+                }
+                let name = if many { format!("{}: ", r.src.name) } else { String::new() };
+                println!("ok: {name}{} function(s) checked, {} planned", r.fns, r.plans.len());
+                for p in &r.plans {
+                    let budget = p.budget_kv_bytes.map(|b| format!(" / budget {}", human_bytes(b as f64))).unwrap_or_default();
+                    println!("  {:<16} peak KV ≤ {}{budget} · prefill ≤ {} tok · decode ≤ {} tok", p.entry, human_bytes(p.peak_kv_bytes), p.prefill_tokens, p.decode_tokens);
+                }
+            }
+            if many {
+                let failed = results.iter().filter(|r| r.diags.iter().any(|d| d.is_error())).count();
+                if errors > 0 {
+                    eprintln!("\n{errors} error(s) in {failed} of {} file(s)", results.len());
+                } else {
+                    println!("checked {} file(s)", results.len());
+                }
+            }
         }
     }
     Ok(if errors > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sink_kind(s: &veer_types::flow::SinkUse) -> &'static str {
+    match (s.privileged, s.egress) {
+        (true, true) => "privileged+egress",
+        (true, false) => "privileged",
+        _ => "egress",
+    }
+}
+
+/// One audited file: either the analysis report, or the compile errors that stopped it.
+struct Audited {
+    src: Source,
+    diags: Vec<veer_syntax::Diagnostic>,
+    report: Option<veer_types::flow::FlowReport>,
+}
+
+fn audit(paths: &[PathBuf], entry: Option<&str>, format: Format, baseline: Option<&Path>, fail_on_new: bool) -> Result<ExitCode, String> {
+    use veer_types::flow::{analyze, fmt_bits};
+    let base = match baseline {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read baseline {}: {e}", p.display()))?;
+            Some(report::load_baseline(&text).map_err(|e| format!("{}: {e}", p.display()))?)
+        }
+        None => None,
+    };
+    let srcs = load_all(paths)?;
+    let many = srcs.len() > 1;
+    let audited: Vec<Audited> = srcs
+        .into_iter()
+        .map(|src| {
+            // Type errors stop the audit of a file; information-flow violations are part of its output.
+            let prog = match veer_syntax::parse(&src.text) {
+                Ok(p) => p,
+                Err(d) => return Audited { src, diags: vec![d], report: None },
+            };
+            let (ck, diags) = veer_types::check(&prog);
+            if diags.iter().any(|d| d.is_error()) {
+                return Audited { src, diags, report: None };
+            }
+            let (report, flow_diags) = analyze(&prog, &ck);
+            Audited { src, diags: flow_diags, report: Some(report) }
+        })
+        .collect();
+    let selected = |a: &'_ Audited| -> Vec<veer_types::flow::FnAudit> {
+        a.report.as_ref().map(|r| r.fns.iter().filter(|f| match entry { Some(e) => f.name == e, None => f.root }).cloned().collect()).unwrap_or_default()
+    };
+    let selections: Vec<Vec<veer_types::flow::FnAudit>> = audited.iter().map(selected).collect();
+    let any_blocked = audited.iter().any(|a| a.report.is_none());
+    if selections.iter().all(|s| s.is_empty()) && !any_blocked {
+        return Err(format!("no function `{}`", entry.unwrap_or("main")));
+    }
+    let violations: usize = audited.iter().filter(|a| a.report.is_some()).map(|a| a.diags.iter().filter(|d| d.is_error()).count()).sum();
+    let compile_errors: usize = audited.iter().filter(|a| a.report.is_none()).map(|a| a.diags.iter().filter(|d| d.is_error()).count()).sum();
+
+    // The certificate: what was proved, per file and function.
+    let mut cert = Certificate::new();
+    for (a, fns) in audited.iter().zip(&selections) {
+        let src = &a.src;
+        let pos = |s: veer_syntax::Span| {
+            let (l, c) = src.line_col(s.start);
+            (l + 1, c + 1)
+        };
+        cert.sources.push(SourceHash { file: src.name.clone(), sha256: sha256_hex(src.text.as_bytes()) });
+        for f in fns {
+            let reads_untrusted = f.sources.iter().any(|s| s.label.untrusted);
+            let reads_secret = f.sources.iter().any(|s| s.label.secret);
+            cert.functions.push(FnSummary { file: src.name.clone(), function: f.name.clone(), endorsed_bits: f.endorsed_bits, budget_bits: f.budget_bits, ok: f.sinks.iter().all(|s| s.ok) });
+            for s in &f.sinks {
+                let taint = s.args.iter().fold(s.pc, |acc, (_, l)| acc.join(*l));
+                let (line, column) = pos(s.span);
+                cert.sinks.push(SinkRecord {
+                    file: src.name.clone(),
+                    function: f.name.clone(),
+                    tool: s.tool.clone(),
+                    kind: sink_kind(s).into(),
+                    line,
+                    column,
+                    ok: s.ok,
+                    // Conservative: the labels that reach the call, or (through `endorse` and
+                    // `declassify`) the function reads that kind of data and the sink is the matching kind.
+                    reachable_from: Reach { untrusted: taint.untrusted || (reads_untrusted && s.privileged), secret: taint.secret || (reads_secret && s.egress) },
+                });
+            }
+            for c in &f.casts {
+                let (line, column) = pos(c.span);
+                cert.casts.push(CastRecord { file: src.name.clone(), function: f.name.clone(), kind: c.kind.into(), line, column, options: c.options, bits: c.bits, times: c.times, total_bits: c.bits * c.times as f64 });
+            }
+        }
+        for d in a.diags.iter().filter(|d| d.is_error()) {
+            let (line, column) = pos(d.span);
+            cert.violations.push(ViolationRecord { file: src.name.clone(), code: d.code.into(), message: d.message.clone(), line, column });
+        }
+    }
+    cert.finish();
+    let diff = base.as_ref().map(|b| report::diff(b, &cert, &baseline.map(display_name).unwrap_or_default()));
+    let riskier = diff.as_ref().map(|d| d.riskier).unwrap_or(false);
+    let records: Vec<_> = audited.iter().flat_map(|a| a.diags.iter().map(|d| d.to_record(&a.src))).collect();
+
+    match format {
+        Format::Json => {
+            let mut functions = Vec::new();
+            for (a, fns) in audited.iter().zip(&selections) {
+                let line = |s: veer_syntax::Span| a.src.line_col(s.start).0 + 1;
+                for f in fns {
+                    functions.push(serde_json::json!({
+                        "file": a.src.name,
+                        "function": f.name,
+                        "sources": f.sources.iter().map(|s| serde_json::json!({"tool": s.tool, "line": line(s.span), "label": label_json(s.label)})).collect::<Vec<_>>(),
+                        "sinks": f.sinks.iter().map(|s| serde_json::json!({
+                            "tool": s.tool, "line": line(s.span), "privileged": s.privileged, "egress": s.egress,
+                            "decided_by": label_json(s.pc), "ok": s.ok,
+                            "args": s.args.iter().map(|(n, l)| serde_json::json!({"name": n, "label": label_json(*l)})).collect::<Vec<_>>(),
+                        })).collect::<Vec<_>>(),
+                        "casts": f.casts.iter().map(|c| serde_json::json!({"kind": c.kind, "line": line(c.span), "options": c.options, "bits": c.bits, "times": c.times})).collect::<Vec<_>>(),
+                        "endorsed_bits": f.endorsed_bits,
+                        "budget_bits": f.budget_bits,
+                        "ok": f.sinks.iter().all(|s| s.ok),
+                    }));
+                }
+            }
+            let mut out = serde_json::json!({
+                "tool": report::tool_json(),
+                "files": audited.iter().map(|a| a.src.name.clone()).collect::<Vec<_>>(),
+                "violations": violations,
+                "errors": compile_errors,
+                "functions": functions,
+                "diagnostics": records,
+                "certificate": cert,
+            });
+            if !many {
+                out["file"] = serde_json::json!(audited[0].src.name);
+            }
+            if let Some(d) = &diff {
+                out["diff"] = serde_json::to_value(d).unwrap();
+            }
+            print_json(&out);
+        }
+        Format::Sarif => print_json(&report::sarif(&records)),
+        Format::Markdown => print!("{}", report::markdown(&cert, diff.as_ref())),
+        Format::Human => {
+            for (a, fns) in audited.iter().zip(&selections) {
+                let src = &a.src;
+                if a.report.is_none() {
+                    eprint!("{}", render_all(&a.diags, src));
+                    continue;
+                }
+                let line = |s: veer_syntax::Span| src.line_col(s.start).0 + 1;
+                if many && fns.is_empty() {
+                    continue;
+                }
+                println!("security audit: {}", src.name);
+                for f in fns {
+                    println!("\nfn {}", f.name);
+                    if f.sources.is_empty() {
+                        println!("  sources   none (no untrusted or secret tool output)");
+                    }
+                    for s in &f.sources {
+                        println!("  source    line {:<4} {:<16} {}", line(s.span), s.tool, s.label.describe());
+                    }
+                    if f.sinks.is_empty() {
+                        println!("  sinks     none (no @privileged or @egress tools called)");
+                    }
+                    for s in &f.sinks {
+                        let args: Vec<String> = s.args.iter().map(|(n, l)| format!("{n}={}", l.describe())).collect();
+                        println!("  {} sink    line {:<4} {:<16} {}; decided by {}; {}", if s.ok { "✓" } else { "✗" }, line(s.span), s.tool, sink_kind(s), s.pc.describe(), args.join(", "));
+                    }
+                    for c in &f.casts {
+                        match c.kind {
+                            "endorse" => println!(
+                                "  endorse   line {:<4} {} value(s), {} bit(s) x {} run(s)",
+                                line(c.span),
+                                c.options.map(|o| o.to_string()).unwrap_or_else(|| "unbounded".into()),
+                                fmt_bits(c.bits),
+                                c.times
+                            ),
+                            _ => println!("  declassify line {}", line(c.span)),
+                        }
+                    }
+                    let ok = f.sinks.iter().all(|s| s.ok);
+                    let budget = f.budget_bits.map(|b| format!(" (budget {b})")).unwrap_or_default();
+                    if ok {
+                        if f.endorsed_bits > 0.0 {
+                            println!("  verdict   untrusted data steers privileged actions only through {} endorsed bit(s){budget}; no secret data reaches egress", fmt_bits(f.endorsed_bits));
+                        } else {
+                            println!("  verdict   no untrusted data can influence a privileged action, and no secret data reaches egress");
+                        }
+                    } else {
+                        println!("  verdict   VIOLATIONS (see below)");
+                    }
+                }
+                if !a.diags.is_empty() {
+                    eprint!("\n{}", render_all(&a.diags, src));
+                }
+                if many {
+                    println!();
+                }
+            }
+            if many {
+                println!("audited {} file(s): {violations} violation(s), {compile_errors} compile error(s)", audited.len());
+            }
+            if let Some(d) = &diff {
+                print!("{}", report::diff_human(d));
+            }
+        }
+    }
+    let failed = violations > 0 || compile_errors > 0 || (fail_on_new && riskier);
+    Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }

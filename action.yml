@@ -1,0 +1,152 @@
+name: Lumvar audit
+description: >-
+  Prove on every pull request that untrusted text cannot choose privileged actions and secret data
+  cannot reach egress tools, upload the findings to GitHub code scanning, and flag changes that are
+  riskier than the base branch.
+author: Veer Shah
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  paths:
+    description: Files or directories to audit, separated by spaces or newlines. Directories are searched recursively for *.veer files.
+    required: false
+    default: "."
+  version:
+    description: Compiler version to install (for example 0.2.0), or "latest".
+    required: false
+    default: latest
+  fail-on-new:
+    description: Fail the job when the change is riskier than baseline-ref. Has no effect without baseline-ref.
+    required: false
+    default: "true"
+  baseline-ref:
+    description: >-
+      Git ref or commit to compare against, usually github.event.pull_request.base.sha. When set, the
+      action audits that commit too and writes a Markdown diff to the job summary. Empty skips the diff.
+    required: false
+    default: ""
+  fail-on-violations:
+    description: Fail the job on any compile error or information-flow violation, including ones that already exist on the base branch.
+    required: false
+    default: "true"
+  upload-sarif:
+    description: Upload the SARIF results to GitHub code scanning (needs the security-events write permission).
+    required: false
+    default: "true"
+  category:
+    description: SARIF category, to keep these results apart from other code scanning tools.
+    required: false
+    default: lumvar
+
+outputs:
+  exit-code:
+    description: Exit code of the audit (0 clean, 1 errors or violations).
+    value: ${{ steps.audit.outputs.exit-code }}
+  sarif-file:
+    description: Path of the SARIF file.
+    value: ${{ steps.audit.outputs.sarif-file }}
+  riskier:
+    description: '"true" when the change is riskier than baseline-ref, "false" when it is not, empty without baseline-ref.'
+    value: ${{ steps.diff.outputs.riskier }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install the veer compiler
+      shell: bash
+      env:
+        VEER_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ "$VEER_VERSION" = "latest" ]; then
+          url="https://github.com/veermshah/veer-site/releases/latest/download/veer-cli-installer.sh"
+        else
+          url="https://github.com/veermshah/veer-site/releases/download/v${VEER_VERSION#v}/veer-cli-installer.sh"
+        fi
+        curl --proto '=https' --tlsv1.2 -LsSf "$url" | sh -s -- --no-modify-path
+        bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        echo "$bin" >> "$GITHUB_PATH"
+        "$bin/veer" --version
+
+    - name: Audit
+      id: audit
+      shell: bash
+      env:
+        VEER_PATHS: ${{ inputs.paths }}
+      run: |
+        set -uo pipefail
+        read -r -a paths <<< "$(printf '%s' "$VEER_PATHS" | tr '\n' ' ')"
+        # Readable log first; its exit code is the same as the SARIF run's.
+        veer audit "${paths[@]}" || true
+        sarif="$RUNNER_TEMP/veer-audit.sarif"
+        veer audit --format sarif "${paths[@]}" > "$sarif"
+        code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" -ge 2 ]; then
+          echo "::error::veer audit could not run (exit $code: usage or I/O error)"
+          exit "$code"
+        fi
+        echo "sarif-file=$sarif" >> "$GITHUB_OUTPUT"
+
+    - name: Upload to code scanning
+      if: inputs.upload-sarif == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.audit.outputs.sarif-file }}
+        category: ${{ inputs.category }}
+
+    - name: Compare with the base branch
+      id: diff
+      shell: bash
+      env:
+        VEER_PATHS: ${{ inputs.paths }}
+        BASE_REF: ${{ inputs.baseline-ref }}
+      run: |
+        set -uo pipefail
+        read -r -a paths <<< "$(printf '%s' "$VEER_PATHS" | tr '\n' ' ')"
+        if [ -z "$BASE_REF" ]; then
+          veer audit --format markdown "${paths[@]}" >> "$GITHUB_STEP_SUMMARY" || true
+          exit 0
+        fi
+        base_src="$RUNNER_TEMP/veer-baseline-src"
+        base_json="$RUNNER_TEMP/veer-baseline.json"
+        rm -rf "$base_src"
+        if ! git fetch --no-tags --depth=1 origin "$BASE_REF"; then
+          echo "::error::cannot fetch baseline-ref $BASE_REF"
+          exit 2
+        fi
+        git worktree add --detach "$base_src" FETCH_HEAD > /dev/null
+        # Same relative paths on both sides, so files are matched by name.
+        (cd "$base_src" && veer audit --format json "${paths[@]}" > "$base_json")
+        code=$?
+        if [ "$code" -ge 2 ]; then
+          echo "::warning::could not audit $BASE_REF (exit $code); comparing against an empty baseline"
+          echo '{"certificate":{}}' > "$base_json"
+        fi
+        git worktree remove --force "$base_src"
+        veer audit --baseline "$base_json" --format markdown "${paths[@]}" >> "$GITHUB_STEP_SUMMARY" || true
+        head_json="$RUNNER_TEMP/veer-head.json"
+        veer audit --baseline "$base_json" --format json "${paths[@]}" > "$head_json" || true
+        riskier="$(jq -r '.diff.riskier' "$head_json")"
+        echo "riskier=$riskier" >> "$GITHUB_OUTPUT"
+
+    - name: Gate
+      shell: bash
+      env:
+        AUDIT_EXIT: ${{ steps.audit.outputs.exit-code }}
+        RISKIER: ${{ steps.diff.outputs.riskier }}
+        FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        FAIL_ON_VIOLATIONS: ${{ inputs.fail-on-violations }}
+      run: |
+        status=0
+        if [ "$FAIL_ON_VIOLATIONS" = "true" ] && [ "$AUDIT_EXIT" = "1" ]; then
+          echo "::error::veer audit found compile errors or information-flow violations (see code scanning or the log above)"
+          status=1
+        fi
+        if [ "$FAIL_ON_NEW" = "true" ] && [ "$RISKIER" = "true" ]; then
+          echo "::error::this change is riskier than the base branch (see the job summary)"
+          status=1
+        fi
+        exit "$status"

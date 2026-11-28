@@ -7,3 +7,4 @@ repository.workspace = true
 description = "Veer language: syntax"
 
 [dependencies]
+serde.workspace = true

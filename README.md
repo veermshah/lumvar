@@ -56,6 +56,10 @@ python3 scripts/gen_site.py            # regenerate cookbook + error pages in ..
 python3 scripts/check_docs.py          # compile every program in the docs
 ```
 
+## CI
+
+`veer check` and `veer audit` take files or directories and `--format human|json|sarif` (audit also `markdown`). `veer audit --format json` includes a deterministic certificate (source hashes, every sink and `endorse`/`declassify` site), and `--baseline old.json --fail-on-new` fails a pull request that makes the program riskier. The root `action.yml` wires this into GitHub code scanning; see [docs/ci.md](docs/ci.md).
+
 ## Releasing
 
 Push a version tag; the release workflow builds macOS (arm64, x64), Windows (x64, MSI), and Linux (x64, arm64) binaries and publishes them, with shell and PowerShell installers, to the public [veer-site releases](https://github.com/veermshah/veer-site/releases):
