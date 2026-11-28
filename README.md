@@ -54,7 +54,8 @@ sink = "both"                      # privileged and egress
 ```
 
 ```sh
-veer check agent.veer              # finds lumvar.policy.toml next to the file, then in the cwd
+veer check agent.veer              # merges every lumvar.policy.toml from the file's dir up to the repo root
+veer check agent.veer --require-policy   # in CI: fail if no policy applies
 veer audit agent.veer --json       # the certificate records the policy path and sha256
 veer check agent.veer --strict     # no policy: unlabelled tool arguments are egress sinks
 ```

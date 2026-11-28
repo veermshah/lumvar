@@ -94,65 +94,103 @@ enum Cmd {
 /// Security policy options shared by `check`, `run` and `audit`.
 #[derive(clap::Args, Clone, Default)]
 struct PolicyArgs {
-    /// Security policy file. Default: `lumvar.policy.toml` next to the source file, then in the current directory.
+    /// An extra security policy file, merged with the ones discovered from the source
+    /// file's directory up to the repository root and in the current directory.
     #[arg(long, value_name = "PATH")]
     policy: Option<PathBuf>,
+    /// Fail if no policy file applies.
+    #[arg(long)]
+    require_policy: bool,
     /// Treat unannotated arguments of tools that no policy or label declares as egress sinks.
     #[arg(long)]
     strict: bool,
 }
 
-/// The policy that applies to one run, and where it came from.
+/// The policies that apply to one run (outermost first, each with its sha256), merged.
 struct PolicyInfo {
-    path: Option<PathBuf>,
-    sha256: Option<String>,
+    files: Vec<(String, String)>,
     opts: veer_types::policy::FlowOptions,
 }
 
-/// Find, read and parse the policy for `file`: `--policy`, else `lumvar.policy.toml`
-/// next to the source file, else in the current directory.
-fn load_policy(file: &Path, args: &PolicyArgs) -> Result<PolicyInfo, String> {
-    use sha2::{Digest, Sha256};
-    use veer_types::policy::{FlowOptions, Policy, POLICY_FILE};
-    let path = match &args.policy {
-        Some(p) => Some(p.clone()),
-        None => {
-            let dir = file
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            [dir.join(POLICY_FILE), PathBuf::from(POLICY_FILE)]
-                .into_iter()
-                .find(|p| p.is_file())
+/// Is there a policy at `p`? Anything there that is not a regular file is an error.
+fn policy_at(p: &Path) -> Result<bool, String> {
+    if std::fs::symlink_metadata(p).is_err() {
+        return Ok(false);
+    }
+    match std::fs::metadata(p) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => Err(format!("policy path {} is not a regular file", p.display())),
+        Err(e) => Err(format!("cannot read policy {}: {e}", p.display())),
+    }
+}
+
+/// Every `lumvar.policy.toml` that applies to `file`: from its directory up to the
+/// repository root (the first directory holding `.git`, else the filesystem root),
+/// plus the current directory's, plus `--policy`. Outermost first.
+fn discover_policies(file: &Path, explicit: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    use veer_types::policy::POLICY_FILE;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let canon = |p: &Path| {
+        let p = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+        p.canonicalize().unwrap_or(p)
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut dir = canon(file).parent().map(Path::to_path_buf);
+    while let Some(d) = dir {
+        let c = d.join(POLICY_FILE);
+        if policy_at(&c)? {
+            found.push(c);
         }
-    };
-    let Some(path) = path else {
-        return Ok(PolicyInfo {
-            path: None,
-            sha256: None,
-            opts: FlowOptions {
-                policy: None,
-                strict: args.strict,
-            },
+        if d.join(".git").exists() {
+            break;
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+    found.reverse();
+    let mut extra = vec![canon(Path::new(POLICY_FILE))];
+    if let Some(p) = explicit {
+        if !policy_at(p)? {
+            return Err(format!("cannot read policy {}: not found", p.display()));
+        }
+        extra.push(canon(p));
+    }
+    for p in extra {
+        if policy_at(&p)? && !found.contains(&p) {
+            found.push(p);
+        }
+    }
+    Ok(found)
+}
+
+/// Read, parse and merge the policies for `file`.
+fn load_policy(file: &Path, args: &PolicyArgs, entry: Option<&str>) -> Result<PolicyInfo, String> {
+    use sha2::{Digest, Sha256};
+    use veer_types::policy::{FlowOptions, Policy};
+    let cwd = std::env::current_dir().ok().and_then(|c| c.canonicalize().ok());
+    let mut merged: Option<Policy> = None;
+    let mut files = Vec::new();
+    for path in discover_policies(file, args.policy.as_deref())? {
+        let shown = cwd.as_ref().and_then(|c| path.strip_prefix(c).ok()).unwrap_or(&path).display().to_string();
+        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read policy {shown}: {e}"))?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| format!("policy {shown} is not UTF-8"))?;
+        let policy = Policy::from_toml(text).map_err(|e| format!("invalid policy {shown}: {}", e.trim_end()))?;
+        let sha = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        merged = Some(match merged {
+            Some(m) => m.merge(&policy),
+            None => policy,
         });
+        files.push((shown, sha));
+    }
+    if args.require_policy && merged.is_none() {
+        return Err(format!("no {} applies to {} (--require-policy)", veer_types::policy::POLICY_FILE, file.display()));
+    }
+    let mut opts = match merged {
+        Some(p) => FlowOptions::with_policy(p),
+        None => FlowOptions::default(),
     };
-    let bytes =
-        std::fs::read(&path).map_err(|e| format!("cannot read policy {}: {e}", path.display()))?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| format!("policy {} is not UTF-8", path.display()))?;
-    let policy = Policy::from_toml(text)
-        .map_err(|e| format!("invalid policy {}: {}", path.display(), e.trim_end()))?;
-    let sha = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let mut opts = FlowOptions::with_policy(policy);
     opts.strict |= args.strict;
-    Ok(PolicyInfo {
-        path: Some(path),
-        sha256: Some(sha),
-        opts,
-    })
+    opts.entry = entry.map(str::to_string);
+    Ok(PolicyInfo { files, opts })
 }
 
 fn main() -> ExitCode {
@@ -196,7 +234,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.cmd {
         Cmd::Check { file, policy } => {
             let src = load(&file)?;
-            let pol = load_policy(&file, &policy)?;
+            let pol = load_policy(&file, &policy, None)?;
             let (prog, ck) = match frontend_with(&src, &pol.opts) {
                 Ok(x) => x,
                 Err(c) => return Ok(c),
@@ -212,10 +250,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             let plans: Vec<_> = plans.into_iter().filter(|p| !p.trace.is_empty()).collect();
             println!("ok: {} function(s) checked, {} planned", ck.fns.len(), plans.len());
-            if let (Some(p), Some(h)) = (&pol.path, &pol.sha256) {
-                println!("  policy {} (sha256 {}){}", p.display(), &h[..12], if pol.opts.strict() { ", strict" } else { "" });
-            } else if pol.opts.strict() {
-                println!("  strict mode (no policy file)");
+            for (p, h) in &pol.files {
+                println!("  policy: {p} (sha256 {})", &h[..12]);
+            }
+            if pol.files.is_empty() {
+                println!("  policy: none");
+            }
+            if pol.opts.strict() {
+                println!("  strict mode");
             }
             for p in &plans {
                 let budget = p.budget_kv_bytes.map(|b| format!(" / budget {}", human_bytes(b as f64))).unwrap_or_default();
@@ -308,15 +350,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         Cmd::Run { file, entry, engine, endpoint, dialect, model, tools, args, stats, policy } => {
             let src = load(&file)?;
-            let pol = load_policy(&file, &policy)?;
+            let pol = load_policy(&file, &policy, Some(&entry))?;
             let (prog, ck) = match frontend_with(&src, &pol.opts) {
                 Ok(x) => x,
                 Err(c) => return Ok(c),
             };
-            if let Some(msg) = untrusted_entry_violation(&prog, &entry, &pol) {
-                eprintln!("error[V0424]: {msg}");
-                return Ok(ExitCode::from(1));
-            }
             let info = ck.fns.get(&entry).ok_or(format!("no function `{entry}`"))?;
             let plan = plan_fn(&prog, &ck, &src, &entry);
             if let Some(p) = &plan {
@@ -419,27 +457,6 @@ fn parse_args(params: &[(String, Ty)], args: &[String]) -> Result<Vec<Value>, St
     Ok(out)
 }
 
-/// Under `entry_params = "untrusted"`, refuse to feed command-line input into a
-/// `@trusted` parameter of a function chosen with `--entry` (a root function with
-/// one is already rejected statically).
-fn untrusted_entry_violation(
-    prog: &veer_syntax::ast::Program,
-    entry: &str,
-    pol: &PolicyInfo,
-) -> Option<String> {
-    use veer_types::policy::Trust;
-    let p = pol.opts.policy.as_ref()?;
-    if p.defaults.entry_params != Trust::Untrusted {
-        return None;
-    }
-    prog.items.iter().find_map(|it| match it {
-        veer_syntax::ast::Item::Fn(f) if f.name.name == entry => f.params.iter().find(|p| p.ty.labels.iter().any(|l| l.name == "trusted")).map(|p| {
-            format!("`--entry {entry}` would pass command-line input into `@trusted` parameter `{}`, and the policy treats entry input as untrusted", p.name.name)
-        }),
-        _ => None,
-    })
-}
-
 fn origin_json(o: veer_types::flow::Origin) -> serde_json::Value {
     serde_json::json!({ "value": o.value, "from": o.from })
 }
@@ -449,11 +466,10 @@ fn policy_json(pol: &PolicyInfo, tools: &[veer_types::flow::ToolLabels]) -> serd
     use veer_types::policy::{Trust, Unlisted};
     let p = pol.opts.policy.as_ref();
     serde_json::json!({
-        "path": pol.path.as_ref().map(|p| p.display().to_string()),
-        "sha256": pol.sha256,
+        "files": pol.files.iter().map(|(p, h)| serde_json::json!({"path": p, "sha256": h})).collect::<Vec<_>>(),
         "strict": pol.opts.strict(),
-        "unlisted_tools": p.map(|p| match p.defaults.unlisted_tools { Unlisted::Deny => "deny", Unlisted::Egress => "egress" }),
-        "entry_params": match p.map(|p| p.defaults.entry_params) { Some(Trust::Untrusted) => "untrusted", _ => "trusted" },
+        "unlisted_tools": p.map(|p| match p.unlisted_tools() { Unlisted::Deny => "deny", Unlisted::Egress => "egress" }),
+        "entry_params": match p.map(|p| p.entry_params()) { Some(Trust::Untrusted) => "untrusted", _ => "trusted" },
         "tools": tools.iter().map(|t| serde_json::json!({
             "name": t.name,
             "privileged": origin_json(t.privileged),
@@ -468,25 +484,25 @@ fn policy_json(pol: &PolicyInfo, tools: &[veer_types::flow::ToolLabels]) -> serd
 /// The policy line of the human `veer audit` output, followed by each tool's effective labels.
 fn policy_human(pol: &PolicyInfo, tools: &[veer_types::flow::ToolLabels]) -> String {
     use veer_types::policy::{Trust, Unlisted};
-    let mut out = match (&pol.path, &pol.sha256, &pol.opts.policy) {
-        (Some(path), Some(sha), Some(p)) => format!(
-            "policy    {} (sha256 {sha}); unlisted tools {}, entry params {}{}",
-            path.display(),
-            match p.defaults.unlisted_tools {
+    let mut out = String::new();
+    for (path, sha) in &pol.files {
+        out.push_str(&format!("policy    {path} (sha256 {sha})\n"));
+    }
+    match &pol.opts.policy {
+        Some(p) => out.push_str(&format!(
+            "policy    merged: unlisted tools {}, entry params {}{}",
+            match p.unlisted_tools() {
                 Unlisted::Deny => "denied",
                 Unlisted::Egress => "egress",
             },
-            match p.defaults.entry_params {
+            match p.entry_params() {
                 Trust::Untrusted => "untrusted",
                 Trust::Trusted => "trusted",
             },
             if pol.opts.strict() { ", strict" } else { "" }
-        ),
-        _ => format!(
-            "policy    none (labels come from the program only){}",
-            if pol.opts.strict() { "; strict" } else { "" }
-        ),
-    };
+        )),
+        None => out.push_str(&format!("policy    none (labels come from the program only){}", if pol.opts.strict() { "; strict" } else { "" })),
+    }
     for t in tools {
         let mut parts = Vec::new();
         let sink = |name: &str, o: veer_types::flow::Origin| {
@@ -536,7 +552,7 @@ fn label_json(l: veer_types::flow::Label) -> serde_json::Value {
 fn audit(file: &Path, entry: Option<&str>, json: bool, policy: &PolicyArgs) -> Result<ExitCode, String> {
     use veer_types::flow::{analyze_with, fmt_bits};
     let src = load(file)?;
-    let pol = load_policy(file, policy)?;
+    let pol = load_policy(file, policy, entry)?;
     // Type errors stop the audit; information-flow violations are part of its output.
     let prog = match veer_syntax::parse(&src.text) {
         Ok(p) => p,
@@ -575,7 +591,7 @@ fn audit(file: &Path, entry: Option<&str>, json: bool, policy: &PolicyArgs) -> R
                     "casts": f.casts.iter().map(|c| serde_json::json!({"kind": c.kind, "line": line(c.span), "options": c.options, "bits": c.bits, "times": c.times})).collect::<Vec<_>>(),
                     "endorsed_bits": f.endorsed_bits,
                     "budget_bits": f.budget_bits,
-                    "ok": f.sinks.iter().all(|s| s.ok),
+                    "ok": errors == 0 && f.sinks.iter().all(|s| s.ok),
                 })
             })
             .collect();
@@ -615,7 +631,8 @@ fn audit(file: &Path, entry: Option<&str>, json: bool, policy: &PolicyArgs) -> R
                     _ => println!("  declassify line {}", line(c.span)),
                 }
             }
-            let ok = f.sinks.iter().all(|s| s.ok);
+            // Any error (a denied tool, a weakened label) voids the certificate, even when every sink checks.
+            let ok = errors == 0 && f.sinks.iter().all(|s| s.ok);
             let budget = f.budget_bits.map(|b| format!(" (budget {b})")).unwrap_or_default();
             if ok {
                 if f.endorsed_bits > 0.0 {

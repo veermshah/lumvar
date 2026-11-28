@@ -59,8 +59,8 @@ makes them untrusted by default.
 ## Security policy
 
 Inline labels are owned by whoever writes the code. To let a security team own
-them instead, put a `lumvar.policy.toml` next to the program (or pass
-`--policy`). It lists every tool's result labels and sink kind, denies tools it
+them instead, put a `lumvar.policy.toml` at the repository root (every such
+file from the program's directory up to the root applies, merged). It lists every tool's result labels and sink kind, denies tools it
 does not list, and makes entry input untrusted; the compiler keeps the stricter
 of the policy and the inline labels, so code can tighten but never loosen.
 `--strict` treats unlabelled tool arguments as egress sinks when there is no
@@ -133,7 +133,8 @@ attacker could choose what gets released.
 ```text
 $ veer audit examples/inbox_agent.veer
 security audit: examples/inbox_agent.veer
-policy    examples/lumvar.policy.toml (sha256 086b92d5...); unlisted tools denied, entry params untrusted
+policy    examples/lumvar.policy.toml (sha256 086b92d5...)
+policy    merged: unlisted tools denied, entry params untrusted
   tool    read_email       not a sink (policy default); returns untrusted (policy); secret (policy+inline)
   tool    archive          privileged (policy+inline); returns untrusted (policy default)
   tool    flag             privileged (policy+inline); returns untrusted (policy default)

@@ -32,7 +32,7 @@
 
 use crate::check::{const_eval, Checked, ConstVal};
 pub use crate::policy::FlowOptions;
-use crate::policy::{Sink, ToolPolicy, Trust, Unlisted, POLICY_FILE};
+use crate::policy::{ToolPolicy, Trust, Unlisted, POLICY_FILE};
 use crate::ty::Ty;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use veer_syntax::ast::*;
@@ -340,6 +340,9 @@ struct An<'a> {
     sinks: BTreeMap<(Vec<Span>, Span), SinkUse>,
     sources: BTreeMap<(Vec<Span>, Span), SourceUse>,
     casts: BTreeMap<(Vec<Span>, Span), CastUse>,
+    /// Parameters of functions that are not entry points but start untrusted under
+    /// a policy when analysed on their own: name span -> (parameter, function).
+    helper_params: HashMap<Span, (String, String)>,
 }
 
 /// Run the information-flow analysis on a type-checked program, with inline labels only.
@@ -376,22 +379,23 @@ fn tool_labels(
         let pol: Option<ToolPolicy> = match (policy, listed) {
             (_, Some(tp)) => Some(tp.clone()),
             (Some(p), None) => {
-                if p.defaults.unlisted_tools == Unlisted::Deny {
+                if p.unlisted_tools() == Unlisted::Deny {
                     diags.push(
                         Diagnostic::error("V0423", t.name.span, format!("tool `{n}` is not listed in the policy, and the policy denies unlisted tools"))
                             .note(format!("the policy owner must add `[tools.{n}]` to {POLICY_FILE} to say what it returns and whether it is a sink")),
                     );
                 }
                 // Unlisted (denied or not): an egress sink with untrusted, public results.
-                Some(ToolPolicy {
-                    returns: Some(Trust::Untrusted),
-                    secret: Some(false),
-                    sink: Some(Sink::Egress),
-                    ..Default::default()
-                })
+                Some(ToolPolicy::unlisted_egress())
             }
             (None, None) => None,
         };
+        if policy.is_some_and(|p| p.denied.contains(n)) {
+            diags.push(
+                Diagnostic::error("V0423", t.name.span, format!("tool `{n}` is listed by one policy file but not by another that denies unlisted tools"))
+                    .note(format!("a nearer {POLICY_FILE} cannot admit a tool the outer policy denies; the outer policy's owner must add `[tools.{n}]`")),
+            );
+        }
         let pol_from = |explicit: bool| {
             if listed.is_some() && explicit {
                 "policy"
@@ -617,7 +621,7 @@ pub fn analyze_with(
     let entry_untrusted = opts
         .policy
         .as_ref()
-        .is_some_and(|p| p.defaults.entry_params == Trust::Untrusted);
+        .is_some_and(|p| p.entry_params() == Trust::Untrusted);
     let mut an = An {
         prog,
         ck,
@@ -631,6 +635,7 @@ pub fn analyze_with(
         sinks: BTreeMap::new(),
         sources: BTreeMap::new(),
         casts: BTreeMap::new(),
+        helper_params: HashMap::new(),
     };
     an.diags.extend(tool_diags);
     // Functions that some other function calls are not roots.
@@ -646,6 +651,18 @@ pub fn analyze_with(
             }
         }
     }
+    // Entry points: functions nobody calls, `main`, and the requested `--entry`,
+    // since each can receive input from outside the program.
+    let is_entry = |n: &str| !called.contains(n) || n == "main" || opts.entry.as_deref() == Some(n);
+    if entry_untrusted {
+        for name in &ck.fn_order {
+            if let Some(f) = an.fn_decl(name).filter(|_| !is_entry(name)) {
+                for p in f.params.iter().filter(|p| !has(&p.ty, "trusted") && !has(&p.ty, "untrusted")) {
+                    an.helper_params.insert(p.name.span, (p.name.name.clone(), name.clone()));
+                }
+            }
+        }
+    }
     let mut report = FlowReport { tools: tool_report, ..Default::default() };
     for name in &ck.fn_order {
         let Some(f) = an.fn_decl(name) else { continue };
@@ -653,7 +670,7 @@ pub fn analyze_with(
         an.sources.clear();
         an.casts.clear();
         an.mult = 1;
-        let root = !called.contains(name);
+        let root = is_entry(name);
         if entry_untrusted && root {
             for p in &f.params {
                 if has(&p.ty, "trusted") {
@@ -681,7 +698,7 @@ pub fn analyze_with(
         }
         report.fns.push(FnAudit {
             name: name.clone(),
-            root: !called.contains(name),
+            root,
             sinks: an.sinks.values().cloned().collect(),
             sources: an.sources.values().cloned().collect(),
             casts,
@@ -728,6 +745,11 @@ impl<'a> An<'a> {
     fn push(&mut self, mut d: Diagnostic) {
         if !self.reported.insert((d.code, d.span)) {
             return;
+        }
+        if matches!(d.code, "V0400" | "V0401") {
+            if let Some((p, f)) = d.labels.iter().find_map(|(s, _)| self.helper_params.get(s)).cloned() {
+                d = d.note(format!("`{p}` is a parameter of `{f}`, which is not an entry point, so the policy starts it untrusted when `{f}` is checked on its own; mark it `{p}: ... @trusted` to require trusted data at every call site instead"));
+            }
         }
         if let Some(c) = self.calls.last() {
             d = d.label(*c, "in this call");

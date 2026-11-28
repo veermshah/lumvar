@@ -16,7 +16,8 @@ sha256.
 ```sh
 veer check  agent.veer                    # finds lumvar.policy.toml automatically
 veer audit  agent.veer --json             # certificate includes policy path and sha256
-veer run    agent.veer --policy ../security/lumvar.policy.toml
+veer run    agent.veer --policy ../security/lumvar.policy.toml   # adds a file, never removes one
+veer check  agent.veer --require-policy   # fail if no policy applies (use this in CI)
 veer check  agent.veer --strict           # no policy: unlabelled tool arguments are egress sinks
 ```
 
@@ -25,7 +26,8 @@ veer check  agent.veer --strict           # no policy: unlabelled tool arguments
 The policy belongs to whoever signs off on what an agent may do: AppSec, a
 platform security team, or the service owner. Developers propose changes to it
 in a pull request like any other file, and the owner reviews them. With GitHub
-code owners, one line makes that review mandatory:
+code owners, one line makes that review mandatory for the file at the repository
+root and for any nested one:
 
 ```text
 # .github/CODEOWNERS
@@ -33,22 +35,34 @@ code owners, one line makes that review mandatory:
 ```
 
 Combine it with branch protection ("Require review from Code Owners") and a CI
-step that runs `veer audit --json` and stores the certificate. The certificate's
-`policy.sha256` then ties each audited build to the exact policy text that was
-reviewed.
+step that runs `veer audit --require-policy --json` and stores the certificate.
+The certificate's `policy.files` (each path with its sha256) then ties each
+audited build to the exact policy text that was reviewed.
 
 ## Where it is found
 
-For `veer check`, `veer run` and `veer audit`, the first of these that exists
-is used:
+For `veer check`, `veer run` and `veer audit`, **every** one of these that
+exists applies, and they are merged by the rule below:
 
-1. the file given with `--policy <path>`;
-2. `lumvar.policy.toml` in the same directory as the source file;
-3. `lumvar.policy.toml` in the current working directory.
+1. `lumvar.policy.toml` in the source file's directory and in each parent
+   directory, up to the repository root (the first directory that contains
+   `.git`; without one, up to the filesystem root);
+2. `lumvar.policy.toml` in the current working directory;
+3. the file given with `--policy <path>`.
+
+So security's file at the repository root applies whether you run from the
+root, from a subfolder, or with an absolute path, and a file a developer adds
+next to an agent can only make things stricter. `--policy` adds a file to the
+set; it cannot remove one. Files above the repository root do not apply.
+
+`veer check` prints each policy that applied (`policy: path (sha256 ...)`) or
+`policy: none`. Pass `--require-policy` to make "no policy found" an error
+(exit code 2) instead of falling back to inline labels.
 
 A file that is named but missing, unreadable or malformed is an error (exit
-code 2), never silently ignored. Unknown keys and values are errors too, so a
-typo such as `sink = "egres"` cannot turn a sink off.
+code 2), never silently ignored, and so is a directory or other non-regular
+file at a policy path. Unknown keys and values are errors too, so a typo such
+as `sink = "egres"` cannot turn a sink off.
 
 Without any policy file the compiler behaves as it did before policies
 existed, with one exception described under "Always rejected" below.
@@ -88,7 +102,23 @@ public_params = []            # these arguments must be public even though the t
 | `tools.NAME.trusted_params`, `public_params` | per-argument requirements for tools that are not sinks as a whole. Naming a parameter the tool does not have is an error (V0425). |
 
 An empty policy file is the strictest one: every tool is denied and entry input
-is untrusted.
+is untrusted. An omitted `[defaults]` key means its strict value (`deny`,
+`untrusted`).
+
+## Merging several policy files
+
+When more than one file applies, the merged policy keeps the stricter value
+everywhere, whichever file it came from:
+
+* `unlisted_tools` is `egress` only if every file says `egress`; `entry_params`
+  is `trusted` only if every file says `trusted`.
+* A tool's result is untrusted if any file says so (an omitted `returns` counts
+  as untrusted), secret if any file says so; its sink kinds are the union, and
+  so are `trusted_params` and `public_params`.
+* A tool listed by one file but not by another that denies unlisted tools stays
+  denied (V0423): a nearer file cannot admit a tool the outer policy has not
+  reviewed. A file with `unlisted_tools = "egress"` contributes "egress sink,
+  untrusted result" for tools it does not list.
 
 ## The merge rule
 
@@ -111,10 +141,28 @@ inline labels:
 A rejected label never takes effect: the requirement still applies, so the
 sink check also reports whatever untrusted or secret data actually reaches it.
 
-On a function that other functions call, `@trusted` on a parameter is a
-requirement checked at every call site, so it stays allowed. Running such a
-function directly with `veer run --entry` under an untrusted-entry policy is
-refused, because its arguments would come from the command line.
+## Entry points and helpers
+
+Entry points are `main`, any function given with `--entry` (to `veer run` or
+`veer audit`), and any function no other function calls. Each can receive
+input from outside the program, so under `entry_params = "untrusted"` its
+parameters start untrusted and `@trusted` on one is V0424, even if some other
+function also calls it.
+
+A helper (a function that is not an entry point) is checked twice: at each call
+site with the real arguments, and on its own, where under a policy its
+unannotated parameters also start untrusted. So a helper that passes a
+parameter to a sink fails on its own:
+
+```text
+fn do_archive(id: str<=256) { let r = archive(id) }   // error[V0400]
+```
+
+The diagnostic carries a note naming the parameter: mark it
+`id: str<=256 @trusted`. On a helper, `@trusted` is a requirement checked at
+every call site, so the obligation moves to the callers, where the real data
+is. Running such a helper directly with `--entry` makes it an entry point
+again, and the annotation is then V0424.
 
 ## Always rejected, with or without a policy
 
@@ -139,7 +187,7 @@ every tool is listed and `--strict` changes nothing.
 
 ## What the audit shows
 
-`veer audit` prints which policy applied and every tool's effective labels,
+`veer audit` prints which policies applied and every tool's effective labels,
 each with where it came from: `policy`, `inline`, `policy+inline` (both say
 so), `policy default` (the tool is covered by the policy but the key was
 omitted, or the tool is unlisted), `strict`, or `default` (no policy, no label).
@@ -147,7 +195,8 @@ omitted, or the tool is unlisted), `strict`, or `default` (no policy, no label).
 ```text
 $ veer audit examples/inbox_agent.veer
 security audit: examples/inbox_agent.veer
-policy    examples/lumvar.policy.toml (sha256 086b92d5...); unlisted tools denied, entry params untrusted
+policy    examples/lumvar.policy.toml (sha256 086b92d5...)
+policy    merged: unlisted tools denied, entry params untrusted
   tool    read_email       not a sink (policy default); returns untrusted (policy); secret (policy+inline)
   tool    archive          privileged (policy+inline); returns untrusted (policy default)
   tool    flag             privileged (policy+inline); returns untrusted (policy default)
@@ -157,12 +206,15 @@ fn main
   ...
 ```
 
+The verdict is green only if the whole program is free of errors: a denied
+tool (V0423) or a rejected label voids the certificate even when every sink
+checks.
+
 `veer audit --json` adds a `policy` object:
 
 ```json
 "policy": {
-  "path": "examples/lumvar.policy.toml",
-  "sha256": "086b92d5...",
+  "files": [ { "path": "examples/lumvar.policy.toml", "sha256": "086b92d5..." } ],
   "strict": false,
   "unlisted_tools": "deny",
   "entry_params": "untrusted",
@@ -177,8 +229,9 @@ fn main
 }
 ```
 
-Without a policy, `path` and `sha256` are `null` and every label comes from
-`inline` or `default`.
+`files` lists every policy that applied, outermost first. Without a policy it
+is empty, `unlisted_tools` is `null`, and every label comes from `inline` or
+`default`.
 
 ## Example
 
@@ -200,8 +253,8 @@ review found with inline-only labels, and what the policy does about each:
 | V0420 | `@untrusted` parameter on a privileged tool (always) |
 | V0421 | `@secret` parameter on an egress tool (always) |
 | V0422 | an inline label would loosen the policy |
-| V0423 | a tool is not listed and the policy denies unlisted tools |
-| V0424 | an entry parameter is `@trusted` but the policy makes entry input untrusted |
+| V0423 | a tool is not listed and a policy denies unlisted tools |
+| V0424 | an entry parameter (`main`, `--entry`, or uncalled) is `@trusted` but the policy makes entry input untrusted |
 | V0425 | the policy names a parameter the tool does not have |
 
 `veer explain V0422` prints the full explanation.

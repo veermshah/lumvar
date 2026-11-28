@@ -188,11 +188,11 @@ codes! {
 "";
 
 "V0423", "tool not listed in the policy",
-"The policy's `[defaults] unlisted_tools = \"deny\"` (the default) requires every tool the program declares to have a `[tools.NAME]` entry saying what it returns and whether it is a privileged or egress sink. A new tool cannot be added without the policy owner's review. Add the entry to `lumvar.policy.toml`, or set `unlisted_tools = \"egress\"` to treat unlisted tools as egress sinks with untrusted results.",
+"The policy's `[defaults] unlisted_tools = \"deny\"` (the default) requires every tool the program declares to have a `[tools.NAME]` entry saying what it returns and whether it is a privileged or egress sink. A new tool cannot be added without the policy owner's review. Add the entry to `lumvar.policy.toml`, or set `unlisted_tools = \"egress\"` to treat unlisted tools as egress sinks with untrusted results. When several policy files apply, a tool listed only by a nearer file is still denied by an outer file that denies unlisted tools.",
 "";
 
 "V0424", "trusted entry parameter under an untrusted-entry policy",
-"The policy sets `[defaults] entry_params = \"untrusted\"` (the default): arguments of an entry function come from outside the program (the host, `veer run --arg doc=@file.txt`), so they start untrusted. Annotating one `@trusted` would loosen that. Remove the annotation and `endorse` a constrained choice where a trusted value is needed, or ask the policy owner to set `entry_params = \"trusted\"`. On a function that other functions call, `@trusted` is a requirement checked at each call site and is allowed.",
+"The policy sets `[defaults] entry_params = \"untrusted\"` (the default): arguments of an entry function (`main`, the function given with `--entry`, or any function nothing calls) come from outside the program (the host, `veer run --arg doc=@file.txt`), so they start untrusted. Annotating one `@trusted` would loosen that. Remove the annotation and `endorse` a constrained choice where a trusted value is needed, or ask the policy owner to set `entry_params = \"trusted\"`. On a function that other functions call, `@trusted` is a requirement checked at each call site and is allowed.",
 "";
 
 "V0425", "policy names an unknown parameter",

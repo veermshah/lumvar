@@ -39,10 +39,7 @@ fn opts(policy: Option<&str>, strict: bool) -> FlowOptions {
             o.strict |= strict;
             o
         }
-        None => FlowOptions {
-            policy: None,
-            strict,
-        },
+        None => FlowOptions { policy: None, strict, entry: None },
     }
 }
 
@@ -102,14 +99,74 @@ fn policy_parses_and_rejects_typos() {
         .implies_strict());
     // An empty policy is the strictest one: deny unlisted tools, untrusted entry input.
     let empty = Policy::from_toml("").unwrap();
-    assert_eq!(
-        empty.defaults.unlisted_tools,
-        veer_types::policy::Unlisted::Deny
-    );
-    assert_eq!(
-        empty.defaults.entry_params,
-        veer_types::policy::Trust::Untrusted
-    );
+    assert_eq!(empty.unlisted_tools(), veer_types::policy::Unlisted::Deny);
+    assert_eq!(empty.entry_params(), veer_types::policy::Trust::Untrusted);
+}
+
+// ---------------------------------------------------------------- merging files
+
+fn merged(outer: &str, inner: &str) -> FlowOptions {
+    FlowOptions::with_policy(Policy::from_toml(outer).unwrap().merge(&Policy::from_toml(inner).unwrap()))
+}
+
+#[test]
+fn a_nearer_policy_can_tighten_but_never_loosen() {
+    let outer = "[tools.read_email]\nsecret = true\n[tools.fetch]\nsink = \"egress\"\n[tools.lookup]\nreturns = \"trusted\"\n";
+    let body = "tool read_email(i: int) -> str<=512\ntool fetch(url: str<=600) -> str<=256\nfn main() { let r = fetch(read_email(0)) }";
+    // The inner file tries to make read_email public and fetch not a sink, and to trust entry input.
+    let loosen = "[defaults]\nunlisted_tools = \"egress\"\nentry_params = \"trusted\"\n[tools.read_email]\nsecret = false\nreturns = \"trusted\"\n[tools.fetch]\nsink = \"none\"\n";
+    let o = merged(outer, loosen);
+    let p = o.policy.as_ref().unwrap();
+    assert_eq!(p.unlisted_tools(), veer_types::policy::Unlisted::Deny);
+    assert_eq!(p.entry_params(), veer_types::policy::Trust::Untrusted);
+    assert_eq!(p.tools["read_email"].secret, Some(true));
+    assert_eq!(p.tools["read_email"].returns, None, "omitted returns (untrusted) beats trusted");
+    err_with(body, &o, "V0402");
+    // Merging is symmetric.
+    err_with(body, &merged(loosen, outer), "V0402");
+    // A nearer file can tighten: lookup becomes privileged and untrusted.
+    let tighten = "[tools.lookup]\nreturns = \"untrusted\"\nsink = \"privileged\"\n";
+    let o = merged(outer, tighten);
+    assert_eq!(o.policy.as_ref().unwrap().tools["lookup"].sink, Some(veer_types::policy::Sink::Privileged));
+    err_with("tool lookup(name: str<=64) -> str<=64\nfn main() { let r = lookup(lookup(\"x\")) }", &o, "V0400");
+    // A tool only the nearer file lists stays denied by the outer one.
+    let o = merged(outer, "[tools.shell]\nreturns = \"trusted\"\n");
+    err_with("tool shell(cmd: str<=64) -> str<=64\nfn main() { }", &o, "V0423");
+    // Unless the outer policy admits unlisted tools as egress: then the merge keeps egress.
+    let o = merged("[defaults]\nunlisted_tools = \"egress\"\n", "[defaults]\nunlisted_tools = \"egress\"\n[tools.shell]\nreturns = \"trusted\"\n");
+    let shell = &o.policy.as_ref().unwrap().tools["shell"];
+    assert!(shell.sink.unwrap().egress());
+    assert_eq!(shell.returns, Some(veer_types::policy::Trust::Untrusted));
+}
+
+// ---------------------------------------------------------------- entry points
+
+#[test]
+fn main_and_the_requested_entry_are_always_entry_points() {
+    let o = opts(Some(POLICY), false);
+    // Calling `main` from an unused function does not make its parameters trusted.
+    err_with(&prog("fn main(doc: str<=256 @trusted) { let r = archive(doc) }\nfn unused() { main(\"x\") }"), &o, "V0424");
+    let rep = report_with(&prog("fn main(doc: str<=256) { let r = archive(doc) }\nfn unused() { main(\"x\") }"), &o);
+    assert!(rep.fns.iter().find(|f| f.name == "main").unwrap().root);
+    // A helper picked with `--entry` is an entry point too.
+    let body = prog("fn helper(id: str<=256 @trusted) { let r = archive(id) }\nfn main() { helper(\"1\") }");
+    ok_with(&body, &o);
+    let mut e = o.clone();
+    e.entry = Some("helper".into());
+    err_with(&body, &e, "V0424");
+}
+
+#[test]
+fn helper_parameter_errors_suggest_trusted() {
+    let src = format!("{HEADER}\n{}", prog("fn do_archive(id: str<=256) { let r = archive(id) }\nfn main() { do_archive(\"1\") }"));
+    let ds = veer_types::frontend_with(&src, &opts(Some(POLICY), false)).unwrap_err();
+    let d = ds.iter().find(|d| d.code == "V0400").unwrap();
+    assert!(d.notes.iter().any(|n| n.contains("not an entry point") && n.contains("@trusted")), "{:?}", d.notes);
+    // No such note for an entry point's own parameter.
+    let src = format!("{HEADER}\n{}", prog("fn main(id: str<=256) { let r = archive(id) }"));
+    let ds = veer_types::frontend_with(&src, &opts(Some(POLICY), false)).unwrap_err();
+    let d = ds.iter().find(|d| d.code == "V0400").unwrap();
+    assert!(!d.notes.iter().any(|n| n.contains("not an entry point")), "{:?}", d.notes);
 }
 
 // ---------------------------------------------------------------- AppSec repros
