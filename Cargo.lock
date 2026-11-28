@@ -614,6 +614,7 @@ dependencies = [
 name = "lumvar-runtime"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "lumvar-numerics",
  "lumvar-plan",
  "lumvar-syntax",

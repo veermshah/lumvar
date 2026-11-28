@@ -65,6 +65,15 @@ enum Cmd {
         json: bool,
     },
     /// Run a program.
+    ///
+    /// The runtime fails closed so the static proof holds at run time: every
+    /// tool the run calls must be bound with --tool (or opt into placeholders
+    /// with --mock-tools); a `choice[...]` generation that is not exactly one of
+    /// its options is an error even if the server ignored the constraint;
+    /// `endorse` checks that the value is one the compiler counted; tool
+    /// arguments arrive as JSON on stdin (environment variables only with
+    /// --tool-env-args); each tool call is killed after --tool-timeout.
+    /// See docs/information-flow.md, "Runtime guarantees".
     Run {
         file: PathBuf,
         #[arg(long, default_value = "main")]
@@ -80,9 +89,21 @@ enum Cmd {
         /// Override the model id sent to the server.
         #[arg(long)]
         model: Option<String>,
-        /// Bind a tool to a shell command: --tool search='curl ...'
+        /// Bind a tool to a shell command: --tool search='curl ...'. Arguments
+        /// arrive as a JSON object on stdin; stdout is the result.
         #[arg(long = "tool", value_name = "NAME=CMD")]
         tools: Vec<String>,
+        /// Answer calls to unbound tools with placeholder text instead of failing
+        /// (for simulated runs; never acts on real data).
+        #[arg(long)]
+        mock_tools: bool,
+        /// Also pass tool arguments as LUMVAR_ARG_<NAME> environment variables
+        /// (legacy; unsafe if the command interpolates them into a shell line).
+        #[arg(long)]
+        tool_env_args: bool,
+        /// Kill a tool call that runs longer than this many seconds and fail the run (0: no limit).
+        #[arg(long, value_name = "SECS", default_value_t = 60)]
+        tool_timeout: u64,
         /// Entry arguments: --arg doc=@file.txt --arg n=3
         #[arg(long = "arg", value_name = "NAME=VALUE")]
         args: Vec<String>,
@@ -278,7 +299,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, model, tools, args, stats } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, model, tools, mock_tools, tool_env_args, tool_timeout, args, stats } => {
             let src = load(&file)?;
             let (prog, ck) = match frontend(&src) {
                 Ok(x) => x,
@@ -309,6 +330,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             };
             let mut it = Interp::new(&prog, &ck, eng);
+            it.mock_tools = mock_tools;
+            it.tool_env_args = tool_env_args;
+            it.tool_timeout = (tool_timeout > 0).then(|| std::time::Duration::from_secs(tool_timeout));
             for t in tools {
                 let (n, c) = t.split_once('=').ok_or("--tool expects NAME=CMD")?;
                 it.bind_tool(n, ToolImpl::Command(c.to_string()));

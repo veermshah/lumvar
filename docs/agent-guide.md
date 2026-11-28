@@ -8,7 +8,7 @@ Lumvar is a programming language for LLM agents and inference programs. The comp
 2. Run `lumvar check FILE --json` (or the MCP tool `lumvar_check`). It returns `ok` plus diagnostics with `code`, `message`, `line`, `column`, `notes` and an `explain` text.
 3. Fix every error. `lumvar explain L0101` explains any code with an example.
 4. If the program calls tools, run `lumvar audit FILE` (MCP: `lumvar_audit`) and make sure every sink is `✓`.
-5. Run it on the deterministic simulator: `lumvar run FILE --stats` (MCP: `lumvar_run`). No GPU or API key needed.
+5. Run it on the deterministic simulator: `lumvar run FILE --stats --mock-tools` (MCP: `lumvar_run`). No GPU or API key needed.
 
 Never silence a diagnostic by weakening a label (for example marking a tool's output `@trusted` when an attacker can write it). That defeats the point of the language. Restructure with the quarantine pattern below instead.
 
@@ -218,9 +218,9 @@ fn main() {
 
 ## Running for real
 
-- `lumvar run FILE --stats` uses the `sim` engine: deterministic text, exact memory accounting.
+- `lumvar run FILE --stats` uses the `sim` engine: deterministic text, exact memory accounting. The runtime fails closed: a call to a tool with no `--tool` binding is an error unless you pass `--mock-tools` (placeholder results).
 - `lumvar run FILE --engine http --endpoint http://localhost:8000 --dialect vllm` (dialects: `sglang`, `vllm`, `llamacpp`, `openai`). `LUMVAR_API_KEY` or `OPENAI_API_KEY` is sent as a bearer token.
-- `--tool search='python search.py'` binds a tool to a command: arguments arrive as JSON on stdin and as `LUMVAR_ARG_<NAME>` environment variables; stdout is the result.
+- `--tool search='python search.py'` binds a tool to a command: arguments arrive as a JSON object on stdin (also as `LUMVAR_ARG_<NAME>` environment variables only with `--tool-env-args`); stdout is the result. Each call is killed after `--tool-timeout` seconds (default 60).
 - `--arg doc=@notes.txt` passes entry arguments (from a file with `@`).
 - Exit codes: 0 ok, 1 compile error, 2 usage error, 3 runtime error.
 

@@ -158,6 +158,43 @@ and comparing the privileged and egress call logs.
   conservatively (every segment gets the joined label), which can reject a safe
   program.
 
+## Runtime guarantees
+
+The static proof is about the program. The runtime makes sure nothing at run
+time quietly steps outside what the proof assumed, and it fails closed: when
+an assumption does not hold, `lumvar run` stops with a runtime error (exit code
+3) before the next tool call, instead of carrying on with data the compiler
+never reasoned about.
+
+| what could go wrong at run time | what the runtime does |
+|---|---|
+| a tool is called but was never bound | error naming the tool and how to bind it (`--tool name='cmd'`). Placeholder results are opt-in with `--mock-tools` (or `Interp::mock_tools` / binding `ToolImpl::Echo` for library callers) |
+| the model server ignores a `choice[...]` constraint and returns free text | error unless the output is exactly one of the listed options (surrounding whitespace and JSON quotes are allowed). This is checked in the interpreter, so it holds for every engine |
+| `endorse` receives a value outside the set the compiler counted | error. For each `endorse` the flow analysis saw untrusted data reach, the runtime checks the value is one of the proved options (or a `bool`), per call path; on a call path the analysis did not record, it applies the union of that site's checks |
+| a tool command interpolates its arguments into a shell line | arguments are passed only as a JSON object on stdin. `LUMVAR_ARG_<NAME>` environment variables are opt-in with `--tool-env-args`, for old scripts |
+| a tool hangs | each call is killed after `--tool-timeout` seconds (default 60, `0` for no limit), together with everything it started (its process group on Unix, its process tree on Windows), and the run fails. Ctrl-C, SIGTERM or SIGHUP to `lumvar` kills the running tool's group too. Tools get no terminal: their stdin is the JSON arguments, and one that opens `/dev/tty` is stopped until the timeout kills it |
+| a `choice[...]` option has surrounding spaces or looks like a JSON string | the raw output is compared first, then trimmed and unquoted forms; whichever matches, the value is always exactly one of the listed options |
+
+```sh
+lumvar run examples/inbox_agent.lum --mock-tools          # simulated run, placeholder tools
+lumvar run agent.lum --engine http --tool read_email='./read.sh' \
+  --tool archive='./archive.sh' --tool flag='./flag.sh' --tool send_email='./send.sh'
+```
+
+**Trusted computing base.** The guarantee above holds if these are correct:
+
+* the compiler (the type checker and the information-flow analysis),
+* the runtime (the interpreter and the checks in this section),
+* your tool bindings: Lumvar trusts a tool declared `@trusted` to return
+  trusted data, and trusts `@privileged` and `@egress` tools to do only what
+  their arguments say.
+
+The model and the serving engine are **not** in the trusted computing base.
+Lumvar does not assume the model follows instructions, and no longer assumes
+the server honors structured-output constraints: a server that ignores a
+`choice[...]` can only make the run fail, not pick an option that was not
+listed.
+
 ## Diagnostics
 
 | code | meaning |

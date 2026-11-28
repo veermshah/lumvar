@@ -206,6 +206,13 @@ pub struct CastUse {
     pub bits: f64,
     /// Upper bound on how many times this site runs per call of the entry function.
     pub times: u64,
+    /// Call sites from the audited entry function down to this cast.
+    pub calls: Vec<Span>,
+    /// Whether untrusted data reaches this site (endorse only).
+    pub untrusted: bool,
+    /// The finite set of strings the endorsed value ranges over, if known
+    /// (endorse only). The runtime checks membership when `untrusted`.
+    pub choices: Option<Vec<String>>,
 }
 
 /// What one entry function can do with untrusted and secret data.
@@ -915,9 +922,20 @@ impl<'a> An<'a> {
                     let bits = if l.untrusted { options.map(|k| (k.max(1) as f64).log2()).unwrap_or(f64::INFINITY) } else { 0.0 };
                     let key = self.key(span);
                     let mult = self.mult;
-                    let c = self.casts.entry(key).or_insert(CastUse { kind: "endorse", span, options, bits: 0.0, times: mult });
+                    let calls = key.0.clone();
+                    let c = self.casts.entry(key).or_insert(CastUse { kind: "endorse", span, options, bits: 0.0, times: mult, calls, untrusted: false, choices: None });
                     c.bits = c.bits.max(if bits.is_finite() { bits } else { 0.0 });
                     c.times = c.times.max(mult);
+                    if l.untrusted {
+                        // Union over revisits (loop fixpoints) of the same call path;
+                        // one revisit with no finite set makes the whole site unknown.
+                        c.choices = match (c.untrusted, c.choices.take(), &choices) {
+                            (false, _, Some(cs)) => Some(cs.iter().cloned().collect()),
+                            (true, Some(prev), Some(cs)) => Some(prev.into_iter().chain(cs.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect()),
+                            _ => None,
+                        };
+                        c.untrusted = true;
+                    }
                     FVal::Data { label: Label { untrusted: false, u_src: None, ..l }, choices }
                 } else {
                     if l.untrusted {
@@ -929,7 +947,8 @@ impl<'a> An<'a> {
                     }
                     let key = self.key(span);
                     let mult = self.mult;
-                    self.casts.entry(key).or_insert(CastUse { kind: "declassify", span, options: None, bits: 0.0, times: mult });
+                    let calls = key.0.clone();
+                    self.casts.entry(key).or_insert(CastUse { kind: "declassify", span, options: None, bits: 0.0, times: mult, calls, untrusted: false, choices: None });
                     FVal::Data { label: Label { secret: false, s_src: None, ..l }, choices }
                 }
             }
