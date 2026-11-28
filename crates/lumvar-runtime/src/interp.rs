@@ -632,7 +632,12 @@ impl<'a> Interp<'a> {
     fn from_json(&self, t: &Ty, j: &serde_json::Value) -> Result<Value, String> {
         use serde_json::Value as J;
         Ok(match (t, j) {
-            (Ty::Str(_), J::String(s)) => Value::Str(s.clone()),
+            (Ty::Str(b), J::String(s)) => {
+                if let Some(b) = b.filter(|b| s.len() as u64 > *b) {
+                    return Err(format!("string is {} tokens (bytes), more than str<={b}", s.len()));
+                }
+                Value::Str(s.clone())
+            }
             (Ty::Int, J::Number(n)) => Value::Int(n.as_i64().ok_or("expected an integer")?),
             (Ty::Float, J::Number(n)) => Value::Float(n.as_f64().unwrap_or(0.0)),
             (Ty::Bool, J::Bool(b)) => Value::Bool(*b),

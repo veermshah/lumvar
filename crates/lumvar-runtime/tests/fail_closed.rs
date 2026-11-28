@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use lumvar_runtime::engine::{enforce_choice, Backend, GenRequest, StoreEngine};
+use lumvar_runtime::engine::{enforce_choice, Backend, GenRequest, Prompt, StoreEngine};
 use lumvar_runtime::{http_engine, sim_engine, Dialect, Interp, ToolImpl, Value};
 
 /// Serve one canned completion per request, like an OpenAI-compatible server
@@ -109,7 +109,7 @@ impl Backend for IgnoresConstraints {
     fn name(&self) -> &'static str {
         "ignores-constraints"
     }
-    fn complete(&mut self, _model: &str, _prompt: &str, _req: &GenRequest) -> Result<(String, Option<u64>), String> {
+    fn complete(&mut self, _model: &str, _prompt: &Prompt<'_>, _req: &GenRequest) -> Result<(String, Option<u64>), String> {
         Ok(("forward".into(), None))
     }
 }

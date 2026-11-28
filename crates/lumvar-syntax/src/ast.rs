@@ -45,6 +45,8 @@ pub struct ModelDecl {
     pub name: Ident,
     pub hf_id: String,
     pub fields: Vec<(Ident, ModelVal)>,
+    /// False for `model m = "id"` with no `{ ... }` block (a hosted API model).
+    pub has_block: bool,
     pub span: Span,
 }
 

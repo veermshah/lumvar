@@ -21,6 +21,10 @@ pub struct ModelInfo {
     /// KV page size in tokens.
     pub block: u64,
     pub max_ctx: Option<u64>,
+    /// A hosted API model declared without KV geometry (no `layers`,
+    /// `kv_heads` or `head_dim`): token budgets still check, KV-byte budgets
+    /// cannot and are skipped by the planner.
+    pub hosted: bool,
 }
 
 impl ModelInfo {
@@ -348,8 +352,11 @@ impl<'a> Checker<'a> {
             kv_fmt: Format::Bf16,
             block: 16,
             max_ctx: None,
+            hosted: false,
         };
         let mut have = HashSet::new();
+        // A hosted API model: `model m = "id"` with no block, or `{ hosted: true, ... }`.
+        info.hosted = !m.has_block;
         for (k, v) in &m.fields {
             have.insert(k.name.as_str());
             match (k.name.as_str(), v) {
@@ -358,6 +365,7 @@ impl<'a> Checker<'a> {
                 ("head_dim", ModelVal::Int(n, _)) => info.head_dim = *n,
                 ("block", ModelVal::Int(n, _)) if *n > 0 => info.block = *n,
                 ("max_ctx", ModelVal::Int(n, _)) => info.max_ctx = Some(*n),
+                ("hosted", ModelVal::Ident(id)) if id.name == "true" || id.name == "false" => info.hosted = id.name == "true",
                 ("kv", ModelVal::Ident(id)) => match Format::parse(&id.name) {
                     Some(f) => info.kv_fmt = f,
                     None => self.err("L0303", id.span, format!("unknown KV format `{}`", id.name)),
@@ -365,8 +373,14 @@ impl<'a> Checker<'a> {
                 _ => self.err("L0118", k.span, format!("invalid model field `{}`", k.name)),
             }
         }
-        for req in ["layers", "kv_heads", "head_dim"] {
-            if !have.contains(req) {
+        let geom = ["layers", "kv_heads", "head_dim"];
+        if info.hosted {
+            for g in geom.iter().filter(|g| have.contains(*g)) {
+                self.err("L0118", m.name.span, format!("hosted model `{}` cannot declare `{g}`: its KV geometry is unknown", m.name.name));
+            }
+        }
+        for req in geom {
+            if !info.hosted && !have.contains(req) {
                 self.err("L0118", m.name.span, format!("model `{}` is missing `{req}`", m.name.name));
             }
         }
