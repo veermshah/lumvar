@@ -96,3 +96,39 @@ fn audit_reports_violations_with_exit_code_1() {
     assert!(out.contains("✗ sink"), "{out}");
     assert!(err.contains("[V0400]"), "{err}");
 }
+
+#[test]
+fn audit_shows_the_exploit_path() {
+    let (code, out, err) = veer(&["audit", "tests/ui/flow_injected_recipient.veer"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("1. line 8    untrusted text enters here (`fetch`)"), "{out}");
+    assert!(out.contains("it becomes argument `to` of `send_email`"), "{out}");
+    assert!(err.contains("= path:") && err.contains("= help:"), "{err}");
+    let (code, out, _) = veer(&["audit", "tests/ui/flow_injected_recipient.veer", "--json"]);
+    assert_eq!(code, 1);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let sink = &v["functions"][0]["sinks"][0];
+    assert_eq!(sink["ok"], false);
+    let path = sink["path"].as_array().unwrap();
+    assert!(path.len() >= 3, "{path:?}");
+    assert_eq!(path[0]["step"], 1);
+    assert_eq!(path[0]["line"], 8);
+    assert_eq!(path[0]["col"], 14);
+    assert_eq!(path[0]["file"], "tests/ui/flow_injected_recipient.veer");
+    let d = &v["violation_details"][0];
+    assert_eq!(d["code"], "V0400");
+    assert_eq!(d["path"].as_array().unwrap().len(), path.len());
+    // A certified program has no paths.
+    let (_, out, _) = veer(&["audit", "examples/inbox_agent.veer", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v["functions"][0]["sinks"].as_array().unwrap().iter().all(|s| s["path"].as_array().unwrap().is_empty()));
+    assert!(v["violation_details"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn unbounded_loop_has_a_dedicated_error() {
+    let (code, _, err) = veer(&["check", "tests/ui/unbounded_while.veer"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("[V0003]") && err.contains("for i in 0..MAX"), "{err}");
+    assert!(!err.contains("expected an expression"), "{err}");
+}

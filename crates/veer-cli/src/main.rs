@@ -361,6 +361,10 @@ fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, Strin
         return Err(format!("no function `{}`", entry.unwrap_or("main")));
     }
     let line = |s: veer_syntax::Span| src.line_col(s.start).0 + 1;
+    let step_json = |i: usize, span: veer_syntax::Span, what: &str| {
+        let (l, c) = src.line_col(span.start);
+        serde_json::json!({"step": i + 1, "message": what, "file": src.name, "line": l + 1, "col": c + 1})
+    };
     let errors = flow_diags.iter().filter(|d| d.is_error()).count();
     if json {
         let v: Vec<serde_json::Value> = fns
@@ -373,6 +377,7 @@ fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, Strin
                         "tool": s.tool, "line": line(s.span), "privileged": s.privileged, "egress": s.egress,
                         "decided_by": label_json(s.pc), "ok": s.ok,
                         "args": s.args.iter().map(|(n, l)| serde_json::json!({"name": n, "label": label_json(*l)})).collect::<Vec<_>>(),
+                        "path": s.path.iter().enumerate().map(|(i, p)| step_json(i, p.span, &p.what)).collect::<Vec<_>>(),
                     })).collect::<Vec<_>>(),
                     "casts": f.casts.iter().map(|c| serde_json::json!({"kind": c.kind, "line": line(c.span), "options": c.options, "bits": c.bits, "times": c.times})).collect::<Vec<_>>(),
                     "endorsed_bits": f.endorsed_bits,
@@ -381,7 +386,19 @@ fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, Strin
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"file": src.name, "violations": errors, "functions": v})).unwrap());
+        let details: Vec<serde_json::Value> = flow_diags
+            .iter()
+            .filter(|d| d.is_error())
+            .map(|d| {
+                let (l, c) = src.line_col(d.span.start);
+                serde_json::json!({
+                    "code": d.code, "message": d.message, "file": src.name, "line": l + 1, "col": c + 1,
+                    "path": d.path.iter().enumerate().map(|(i, (sp, w))| step_json(i, *sp, w)).collect::<Vec<_>>(),
+                    "help": d.help,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"file": src.name, "violations": errors, "violation_details": details, "functions": v})).unwrap());
     } else {
         println!("security audit: {}", src.name);
         for f in &fns {
@@ -403,6 +420,9 @@ fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, Strin
                 };
                 let args: Vec<String> = s.args.iter().map(|(n, l)| format!("{n}={}", l.describe())).collect();
                 println!("  {} sink    line {:<4} {:<16} {kind}; decided by {}; {}", if s.ok { "✓" } else { "✗" }, line(s.span), s.tool, s.pc.describe(), args.join(", "));
+                for (i, p) in s.path.iter().enumerate() {
+                    println!("              {}. line {:<4} {}", i + 1, line(p.span), p.what);
+                }
             }
             for c in &f.casts {
                 match c.kind {

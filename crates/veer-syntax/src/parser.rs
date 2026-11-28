@@ -422,6 +422,12 @@ impl Parser {
                 StmtKind::Rollback(self.expr()?)
             }
             Tok::Kw(Kw::If) => return self.if_stmt(),
+            Tok::Ident(w) if (w == "while" || w == "loop") && self.unbounded_loop_ahead() => {
+                let what = if w == "while" { "`while` loops are not supported" } else { "`loop` is not supported" };
+                return Err(Diagnostic::error("V0003", self.span(), format!("{what}: loops must have a bound the compiler can see"))
+                    .note("the planner needs a static trip count to bound KV memory and cost")
+                    .help("write `for i in 0..MAX { ... }` with a constant `MAX`, and `return` early (or branch on a flag) once the work is done"));
+            }
             Tok::Kw(Kw::For) => {
                 self.bump();
                 let var = self.ident()?;
@@ -445,6 +451,18 @@ impl Parser {
         let s = Stmt { kind, span: start.to(self.prev_span()) };
         self.eat(&Tok::Semi);
         Ok(s)
+    }
+
+    /// `while cond {` or `loop {` at the start of a statement (and not, say, a variable called `loop`).
+    fn unbounded_loop_ahead(&self) -> bool {
+        let next = &self.toks[(self.pos + 1).min(self.toks.len() - 1)];
+        if next.nl_before {
+            return false;
+        }
+        match self.peek() {
+            Tok::Ident(w) if w == "loop" => next.tok == Tok::LBrace,
+            _ => !matches!(next.tok, Tok::Eq | Tok::Dot | Tok::LBracket | Tok::RBrace | Tok::Semi | Tok::Eof),
+        }
     }
 
     fn if_stmt(&mut self) -> PResult<Stmt> {

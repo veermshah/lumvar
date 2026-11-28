@@ -37,7 +37,11 @@ use veer_syntax::ast::*;
 use veer_syntax::{Diagnostic, Span};
 
 /// A point in the label lattice, plus (for diagnostics) where the taint came from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// `u_path` / `s_path` point into the analysis' path arena: a short chain of
+/// steps from the source to here (see [`PathStep`]). They are provenance only,
+/// so equality ignores them and the fixpoints are unaffected.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Label {
     pub untrusted: bool,
     pub secret: bool,
@@ -45,10 +49,21 @@ pub struct Label {
     pub u_src: Option<Span>,
     /// First secret source that flowed here.
     pub s_src: Option<Span>,
+    /// How the untrusted taint got here (diagnostics only).
+    pub u_path: Option<PathId>,
+    /// How the secret taint got here (diagnostics only).
+    pub s_path: Option<PathId>,
 }
 
+impl PartialEq for Label {
+    fn eq(&self, o: &Label) -> bool {
+        self.untrusted == o.untrusted && self.secret == o.secret && self.u_src == o.u_src && self.s_src == o.s_src
+    }
+}
+impl Eq for Label {}
+
 impl Label {
-    pub const BOTTOM: Label = Label { untrusted: false, secret: false, u_src: None, s_src: None };
+    pub const BOTTOM: Label = Label { untrusted: false, secret: false, u_src: None, s_src: None, u_path: None, s_path: None };
 
     pub fn join(self, o: Label) -> Label {
         Label {
@@ -56,6 +71,8 @@ impl Label {
             secret: self.secret || o.secret,
             u_src: if self.untrusted { self.u_src.or(o.u_src) } else { o.u_src.or(self.u_src) },
             s_src: if self.secret { self.s_src.or(o.s_src) } else { o.s_src.or(self.s_src) },
+            u_path: if self.untrusted { self.u_path.or(o.u_path) } else { o.u_path.or(self.u_path) },
+            s_path: if self.secret { self.s_path.or(o.s_path) } else { o.s_path.or(self.s_path) },
         }
     }
 
@@ -71,6 +88,80 @@ impl Label {
             (false, true) => "trusted, secret",
             (true, true) => "untrusted, secret",
         }
+    }
+}
+
+/// Index of a node in the path arena of one [`analyze`] run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PathId(u32);
+
+/// Most steps kept for one path, counting the source and the sink. Longer
+/// paths keep the source and the most recent steps.
+pub const MAX_PATH_STEPS: usize = 8;
+
+/// One step of an exploit path: what happened to the tainted data, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathStep {
+    pub span: Span,
+    pub what: String,
+}
+
+struct PathNode {
+    span: Span,
+    what: String,
+    parent: Option<PathId>,
+}
+
+/// Hash-consed provenance chains. Each node is one step; a label points at the
+/// newest step of its chain. Interning keeps the arena small when loops and
+/// branches recompute the same flows.
+#[derive(Default)]
+struct Paths {
+    nodes: Vec<PathNode>,
+    index: HashMap<(Span, String, Option<PathId>), PathId>,
+}
+
+impl Paths {
+    fn intern(&mut self, span: Span, what: String, parent: Option<PathId>) -> PathId {
+        let key = (span, what, parent);
+        if let Some(id) = self.index.get(&key) {
+            return *id;
+        }
+        let id = PathId(self.nodes.len() as u32);
+        self.nodes.push(PathNode { span, what: key.1.clone(), parent });
+        self.index.insert(key, id);
+        id
+    }
+
+    /// The steps of a chain, source first.
+    fn chain(&self, id: Option<PathId>) -> Vec<PathStep> {
+        let mut out = Vec::new();
+        let mut cur = id;
+        while let Some(PathId(i)) = cur {
+            let n = &self.nodes[i as usize];
+            out.push(PathStep { span: n.span, what: n.what.clone() });
+            cur = n.parent;
+        }
+        out.reverse();
+        out
+    }
+
+    /// Add a step, unless the chain already passes through `span` (loops, re-binding).
+    fn extend(&mut self, p: PathId, span: Span, what: &str) -> PathId {
+        let chain = self.chain(Some(p));
+        if chain.iter().any(|s| s.span == span) {
+            return p;
+        }
+        // One slot is left for the sink, which the diagnostic adds.
+        if chain.len() < MAX_PATH_STEPS - 1 {
+            return self.intern(span, what.to_string(), Some(p));
+        }
+        let keep = MAX_PATH_STEPS - 3;
+        let mut id = self.intern(chain[0].span, chain[0].what.clone(), None);
+        for st in &chain[chain.len() - keep..] {
+            id = self.intern(st.span, st.what.clone(), Some(id));
+        }
+        self.intern(span, what.to_string(), Some(id))
     }
 }
 
@@ -124,6 +215,15 @@ impl FVal {
                 }
             }
             FVal::Tuple(vs) => vs.iter_mut().for_each(|v| v.taint_mut(l, ctx)),
+        }
+    }
+
+    /// Apply `f` to every label in the value (data leaves and context segments).
+    fn map_labels(&mut self, f: &mut dyn FnMut(Label) -> Label) {
+        match self {
+            FVal::Data { label, .. } => *label = f(*label),
+            FVal::Ctx(segs) => segs.iter_mut().for_each(|s| s.kv = f(s.kv)),
+            FVal::Tuple(vs) => vs.iter_mut().for_each(|v| v.map_labels(f)),
         }
     }
 
@@ -185,6 +285,8 @@ pub struct SinkUse {
     pub pc: Label,
     pub args: Vec<(String, Label)>,
     pub ok: bool,
+    /// For a violation: how the offending data reaches this call (source first, sink last).
+    pub path: Vec<PathStep>,
 }
 
 /// A call to a tool whose results are untrusted or secret.
@@ -305,6 +407,7 @@ struct An<'a> {
     sinks: BTreeMap<(Vec<Span>, Span), SinkUse>,
     sources: BTreeMap<(Vec<Span>, Span), SourceUse>,
     casts: BTreeMap<(Vec<Span>, Span), CastUse>,
+    paths: Paths,
 }
 
 /// Run the information-flow analysis on a type-checked program.
@@ -322,7 +425,7 @@ pub fn analyze(prog: &Program, ck: &Checked) -> (FlowReport, Vec<Diagnostic>) {
                     (p.name.name.clone(), r)
                 })
                 .collect();
-            let ret = Label { untrusted: !has(&t.ret, "trusted"), secret: has(&t.ret, "secret"), u_src: None, s_src: None };
+            let ret = Label { untrusted: !has(&t.ret, "trusted"), secret: has(&t.ret, "secret"), ..Label::BOTTOM };
             tools.insert(t.name.name.clone(), ToolFlow { privileged, egress, params, ret });
         }
     }
@@ -339,6 +442,7 @@ pub fn analyze(prog: &Program, ck: &Checked) -> (FlowReport, Vec<Diagnostic>) {
         sinks: BTreeMap::new(),
         sources: BTreeMap::new(),
         casts: BTreeMap::new(),
+        paths: Paths::default(),
     };
     // Functions that some other function calls are not roots.
     let mut called = HashSet::new();
@@ -399,7 +503,7 @@ pub fn fmt_bits(b: f64) -> String {
 /// The value a parameter starts with when its function is analysed as an entry point:
 /// trusted and public unless the type says otherwise.
 fn initial(t: &TypeExpr) -> FVal {
-    let l = Label { untrusted: has(t, "untrusted"), secret: has(t, "secret"), u_src: if has(t, "untrusted") { Some(t.span) } else { None }, s_src: if has(t, "secret") { Some(t.span) } else { None } };
+    let l = Label { untrusted: has(t, "untrusted"), secret: has(t, "secret"), u_src: if has(t, "untrusted") { Some(t.span) } else { None }, s_src: if has(t, "secret") { Some(t.span) } else { None }, ..Label::BOTTOM };
     match &t.kind {
         TypeExprKind::Ctx(_) => FVal::Ctx(vec![Seg { name: None, kv: l }]),
         TypeExprKind::Tuple(ts) if !ts.is_empty() => FVal::Tuple(ts.iter().map(|x| initial(x).taint(l)).collect()),
@@ -429,22 +533,77 @@ impl<'a> An<'a> {
         (self.calls.clone(), s)
     }
 
+    // ---------------------------------------------------------------- provenance
+
+    fn ext(&mut self, p: Option<PathId>, src: Option<Span>, root: &str, span: Span, what: &str) -> Option<PathId> {
+        let p = match p {
+            Some(p) => p,
+            None => self.paths.intern(src?, root.to_string(), None),
+        };
+        Some(self.paths.extend(p, span, what))
+    }
+
+    /// Record a step on the untrusted (`u`) and/or secret (`s`) path of `l`, for the dimensions `l` has.
+    fn step_dims(&mut self, mut l: Label, u: bool, s: bool, span: Span, what: &str) -> Label {
+        if u && l.untrusted {
+            l.u_path = self.ext(l.u_path, l.u_src, "untrusted data enters here", span, what);
+        }
+        if s && l.secret {
+            l.s_path = self.ext(l.s_path, l.s_src, "secret data enters here", span, what);
+        }
+        l
+    }
+
+    fn step(&mut self, l: Label, span: Span, what: &str) -> Label {
+        self.step_dims(l, true, true, span, what)
+    }
+
+    fn step_val(&mut self, mut v: FVal, span: Span, what: &str) -> FVal {
+        v.map_labels(&mut |l| self.step(l, span, what));
+        v
+    }
+
+    /// The steps from the source of one taint dimension of `l` to `sink`.
+    fn path_to(&self, l: Label, secret: bool, sink: Span, last: String) -> Vec<PathStep> {
+        let p = if secret { l.s_path } else { l.u_path };
+        let mut chain = self.paths.chain(p);
+        if chain.is_empty() {
+            return chain;
+        }
+        if chain.last().map(|s| s.span) != Some(sink) {
+            chain.push(PathStep { span: sink, what: last });
+        }
+        chain
+    }
+
+    /// Attach the exploit path to `d`, or fall back to a plain "enters here" label when there is none.
+    fn with_path(&self, mut d: Diagnostic, l: Label, secret: bool, sink: Span, last: String) -> Diagnostic {
+        let steps = self.path_to(l, secret, sink, last);
+        if steps.is_empty() {
+            let (src, what) = if secret { (l.s_src, "secret data enters here") } else { (l.u_src, "untrusted data enters here") };
+            if let Some(s) = src {
+                d = d.label(s, what);
+            }
+            return d;
+        }
+        for st in steps {
+            d = d.step(st.span, st.what);
+        }
+        d
+    }
+
     /// Check a value against the labels written on a type (`@trusted`, `@public`), recursively through tuples.
     fn check_req(&mut self, v: &FVal, t: &TypeExpr, span: Span, what: &str) {
         let l = v.label();
         if has(t, "trusted") && l.untrusted {
-            let mut d = Diagnostic::error("V0400", span, format!("{what} is marked `@trusted` but may be controlled by untrusted data"));
-            if let Some(s) = l.u_src {
-                d = d.label(s, "untrusted data enters here");
-            }
-            self.push(d);
+            let d = Diagnostic::error("V0400", span, format!("{what} is marked `@trusted` but may be controlled by untrusted data"));
+            let d = self.with_path(d, l, false, span, format!("it reaches {what}, which must be trusted"));
+            self.push(d.help(help_untrusted_value()));
         }
         if has(t, "public") && l.secret {
-            let mut d = Diagnostic::error("V0402", span, format!("{what} is marked `@public` but may contain secret data"));
-            if let Some(s) = l.s_src {
-                d = d.label(s, "secret data enters here");
-            }
-            self.push(d);
+            let d = Diagnostic::error("V0402", span, format!("{what} is marked `@public` but may contain secret data"));
+            let d = self.with_path(d, l, true, span, format!("it reaches {what}, which must be public"));
+            self.push(d.help(help_secret_value(l.untrusted)));
         }
         if let (TypeExprKind::Tuple(ts), FVal::Tuple(vs)) = (&t.kind, v) {
             for (te, x) in ts.iter().zip(vs) {
@@ -455,7 +614,7 @@ impl<'a> An<'a> {
 
     /// Apply the labels a type declares as assumptions (`@untrusted`, `@secret`).
     fn assume(&self, v: FVal, t: &TypeExpr) -> FVal {
-        let l = Label { untrusted: has(t, "untrusted"), secret: has(t, "secret"), u_src: Some(t.span), s_src: Some(t.span) };
+        let l = Label { untrusted: has(t, "untrusted"), secret: has(t, "secret"), u_src: Some(t.span), s_src: Some(t.span), ..Label::BOTTOM };
         let l = Label { u_src: if l.untrusted { l.u_src } else { None }, s_src: if l.secret { l.s_src } else { None }, ..l };
         let v = v.taint(l);
         match (&t.kind, v) {
@@ -467,8 +626,25 @@ impl<'a> An<'a> {
     fn run_fn(&mut self, f: &FnDecl, args: Vec<FVal>, call: Option<Span>, pc: Label) -> FVal {
         let mut scope = HashMap::new();
         for (p, v) in f.params.iter().zip(args) {
-            let v = self.assume(v, &p.ty);
-            scope.insert(p.name.name.clone(), v);
+            let mut v = self.assume(v, &p.ty);
+            let pname = &p.name.name;
+            if call.is_none() {
+                // An entry parameter declared `@untrusted` / `@secret` is a source.
+                let ur = format!("untrusted input enters here (parameter `{pname}`)");
+                let sr = format!("secret input enters here (parameter `{pname}`)");
+                v.map_labels(&mut |mut l| {
+                    if l.untrusted && l.u_path.is_none() {
+                        l.u_path = l.u_src.map(|s| self.paths.intern(s, ur.clone(), None));
+                    }
+                    if l.secret && l.s_path.is_none() {
+                        l.s_path = l.s_src.map(|s| self.paths.intern(s, sr.clone(), None));
+                    }
+                    l
+                });
+            } else {
+                v = self.step_val(v, p.name.span, &format!("it is passed in as parameter `{pname}` of `{}`", f.name.name));
+            }
+            scope.insert(pname.clone(), v);
         }
         if let Some(c) = call {
             self.calls.push(c);
@@ -505,6 +681,7 @@ impl<'a> An<'a> {
     fn bind(&mut self, st: &mut St, pat: &Pattern, v: FVal) {
         match pat {
             Pattern::Ident(id) => {
+                let v = self.step_val(v, id.span, &format!("it flows into `{}`", id.name));
                 st.scopes.last_mut().unwrap().insert(id.name.clone(), v);
             }
             Pattern::Wildcard(_) => {}
@@ -527,6 +704,7 @@ impl<'a> An<'a> {
     fn assign(&mut self, st: &mut St, pat: &Pattern, v: FVal) {
         match pat {
             Pattern::Ident(id) => {
+                let v = self.step_val(v, id.span, &format!("it flows into `{}`", id.name));
                 for s in st.scopes.iter_mut().rev() {
                     if let Some(slot) = s.get_mut(&id.name) {
                         *slot = v;
@@ -589,6 +767,7 @@ impl<'a> An<'a> {
             }
             StmtKind::If { cond, then, els } => {
                 let cl = self.eval(st, cond).label();
+                let cl = self.step(cl, cond.span, "it decides which branch of this `if` runs");
                 let outer_pc = st.pc;
                 let branch_pc = st.eff_pc().join(cl);
                 let mut a = st.clone();
@@ -631,6 +810,7 @@ impl<'a> An<'a> {
                         (l, trips)
                     }
                 };
+                let il = self.step(il, for_iter_span(iter), "it decides how often this loop runs");
                 let outer_pc = st.pc;
                 let saved_mult = self.mult;
                 self.mult = self.mult.saturating_mul(trips.max(1));
@@ -715,7 +895,9 @@ impl<'a> An<'a> {
             ExprKind::Append { ctx, label, text } => {
                 let mut segs = self.eval(st, ctx).segs();
                 let t = self.eval(st, text).label();
-                let kv = last_kv(&segs).join(t).join(st.eff_pc());
+                let prev = last_kv(&segs);
+                let kv = prev.join(t).join(st.eff_pc());
+                let kv = self.step_dims(kv, !prev.untrusted, !prev.secret, text.span, "it is appended to the context (`++`)");
                 segs.push(Seg { name: label.as_ref().map(|l| l.name.clone()), kv });
                 FVal::Ctx(segs)
             }
@@ -732,6 +914,8 @@ impl<'a> An<'a> {
                 };
                 // The model is an arbitrary function of its whole context.
                 let kv = last_kv(&segs).join(st.eff_pc()).join(sl);
+                let kw = Span::new(e.span.start, (e.span.start + 3).min(e.span.end));
+                let kv = self.step(kv, kw, "the model reads it, so its reply depends on it (`gen`)");
                 segs.push(Seg { name: None, kv });
                 let choices = match constraint {
                     Some(Constraint::Choice(opts)) => Some(opts.iter().cloned().collect()),
@@ -742,6 +926,7 @@ impl<'a> An<'a> {
             ExprKind::Splice { ctx, span_name, new_label, text } => {
                 let mut segs = self.eval(st, ctx).segs();
                 let t = self.eval(st, text).label().join(st.eff_pc());
+                let t = self.step(t, text.span, "it is spliced into the context");
                 match segs.iter().position(|s| s.name.as_deref() == Some(span_name.name.as_str())) {
                     Some(i) => {
                         let before = last_kv(&segs[..i]);
@@ -750,7 +935,8 @@ impl<'a> An<'a> {
                         // Later KV was computed while attending to the old span: it keeps that
                         // taint (already folded in, cumulatively) and gains the new text's.
                         for s in &mut segs[i + 1..] {
-                            s.kv = s.kv.join(kv);
+                            let old = s.kv;
+                            s.kv = self.step_dims(old, true, true, span_name.span, "it survives the splice: later KV was computed while attending to it").join(kv);
                         }
                     }
                     None => {
@@ -822,13 +1008,15 @@ impl<'a> An<'a> {
                 self.check_req(&v, &p.ty, a.span, &format!("argument `{}` of `{n}`", p.name.name));
                 vals.push(v);
             }
-            return self.run_fn(f, vals, Some(span), st.eff_pc());
+            let r = self.run_fn(f, vals, Some(span), st.eff_pc());
+            return self.step_val(r, span, &format!("it comes back from `{n}`"));
         }
         if let Some(tf) = self.tools.get(n).cloned() {
             let pc = st.eff_pc();
             let mut joined = Label::BOTTOM;
             let mut arg_labels = Vec::new();
             let mut ok = true;
+            let mut viol_path: Option<Vec<PathStep>> = None;
             for (a, (pname, req)) in args.iter().zip(&tf.params) {
                 let l = self.eval(st, a).label();
                 joined = joined.join(l);
@@ -836,48 +1024,57 @@ impl<'a> An<'a> {
                 if req.trusted && l.untrusted {
                     ok = false;
                     let why = if tf.privileged { format!("`{n}` is privileged") } else { format!("parameter `{pname}` is `@trusted`") };
-                    let mut d = Diagnostic::error("V0400", a.span, format!("argument `{pname}` of `{n}` may be controlled by untrusted data ({why})"));
-                    if let Some(s) = l.u_src {
-                        d = d.label(s, "untrusted data enters here");
-                    }
-                    self.push(d.note("a prompt injection in that data could choose this value; `endorse` a constrained choice or take the value from trusted input"));
+                    let last = format!("it becomes argument `{pname}` of `{n}`");
+                    viol_path.get_or_insert_with(|| self.path_to(l, false, a.span, last.clone()));
+                    let d = Diagnostic::error("V0400", a.span, format!("argument `{pname}` of `{n}` may be controlled by untrusted data ({why})"));
+                    let d = self.with_path(d, l, false, a.span, last);
+                    self.push(d.note("a prompt injection in that data could choose this value").help(help_untrusted_arg(n, pname)[0].clone()).help(help_untrusted_arg(n, pname)[1].clone()));
                 }
                 if req.public && l.secret {
                     ok = false;
                     let why = if tf.egress { format!("`{n}` is egress") } else { format!("parameter `{pname}` is `@public`") };
-                    let mut d = Diagnostic::error("V0402", a.span, format!("argument `{pname}` of `{n}` may contain secret data ({why})"));
-                    if let Some(s) = l.s_src {
-                        d = d.label(s, "secret data enters here");
-                    }
-                    self.push(d.note("this would let an attacker exfiltrate it; `declassify` trusted data if releasing it is intended"));
+                    let last = if tf.egress { format!("it becomes argument `{pname}` of `{n}`, which sends it out") } else { format!("it becomes argument `{pname}` of `{n}`") };
+                    viol_path.get_or_insert_with(|| self.path_to(l, true, a.span, last.clone()));
+                    let d = Diagnostic::error("V0402", a.span, format!("argument `{pname}` of `{n}` may contain secret data ({why})"));
+                    let d = self.with_path(d, l, true, a.span, last);
+                    self.push(d.note("this would let an attacker exfiltrate it").help(help_secret_arg(n, pname, l.untrusted)));
                 }
             }
             if tf.privileged && pc.untrusted {
                 ok = false;
-                let mut d = Diagnostic::error("V0401", span, format!("whether privileged tool `{n}` runs depends on untrusted data"));
-                if let Some(s) = pc.u_src {
-                    d = d.label(s, "untrusted data enters here");
-                }
-                self.push(d.note("decide on trusted data, or `endorse` a constrained choice first"));
+                let last = format!("so it decides whether privileged `{n}` runs");
+                viol_path.get_or_insert_with(|| self.path_to(pc, false, span, last.clone()));
+                let d = Diagnostic::error("V0401", span, format!("whether privileged tool `{n}` runs depends on untrusted data"));
+                let d = self.with_path(d, pc, false, span, last);
+                self.push(d.note("even with trusted arguments, an attacker could decide whether the action happens").help(help_untrusted_pc(n)));
             }
             if tf.egress && pc.secret {
                 ok = false;
-                let mut d = Diagnostic::error("V0403", span, format!("whether egress tool `{n}` runs depends on secret data"));
-                if let Some(s) = pc.s_src {
-                    d = d.label(s, "secret data enters here");
-                }
-                self.push(d);
+                let last = format!("so whether egress `{n}` runs reveals it");
+                viol_path.get_or_insert_with(|| self.path_to(pc, true, span, last.clone()));
+                let d = Diagnostic::error("V0403", span, format!("whether egress tool `{n}` runs depends on secret data"));
+                let d = self.with_path(d, pc, true, span, last);
+                self.push(d.help(help_secret_pc(n, pc.untrusted)));
             }
             let key = self.key(span);
             if tf.privileged || tf.egress {
-                let entry = self.sinks.entry(key.clone()).or_insert(SinkUse { tool: n.to_string(), span, privileged: tf.privileged, egress: tf.egress, pc: Label::BOTTOM, args: arg_labels.iter().map(|(p, _)| (p.clone(), Label::BOTTOM)).collect(), ok: true });
+                let entry = self.sinks.entry(key.clone()).or_insert(SinkUse { tool: n.to_string(), span, privileged: tf.privileged, egress: tf.egress, pc: Label::BOTTOM, args: arg_labels.iter().map(|(p, _)| (p.clone(), Label::BOTTOM)).collect(), ok: true, path: vec![] });
                 entry.pc = entry.pc.join(pc);
                 for (slot, (_, l)) in entry.args.iter_mut().zip(&arg_labels) {
                     slot.1 = slot.1.join(*l);
                 }
                 entry.ok &= ok;
+                if entry.path.is_empty() {
+                    entry.path = viol_path.unwrap_or_default();
+                }
             }
-            let src = Label { u_src: if tf.ret.untrusted { Some(span) } else { None }, s_src: if tf.ret.secret { Some(span) } else { None }, ..tf.ret };
+            let mut src = Label { u_src: if tf.ret.untrusted { Some(span) } else { None }, s_src: if tf.ret.secret { Some(span) } else { None }, ..tf.ret };
+            if src.untrusted {
+                src.u_path = Some(self.paths.intern(span, format!("untrusted text enters here (`{n}`)"), None));
+            }
+            if src.secret {
+                src.s_path = Some(self.paths.intern(span, format!("secret data enters here (`{n}`)"), None));
+            }
             if (tf.ret.untrusted || tf.ret.secret) && !(tf.privileged || tf.egress) {
                 self.sources.entry(key).or_insert(SourceUse { tool: n.to_string(), span, label: src });
             }
@@ -889,11 +1086,9 @@ impl<'a> An<'a> {
                 let l = v.label();
                 let pc = st.eff_pc();
                 if pc.untrusted {
-                    let mut d = Diagnostic::error("V0405", span, format!("`{n}` runs on a path that depends on untrusted data"));
-                    if let Some(s) = pc.u_src {
-                        d = d.label(s, "untrusted data enters here");
-                    }
-                    self.push(d.note("robust declassification: an attacker must not decide what gets upgraded"));
+                    let d = Diagnostic::error("V0405", span, format!("`{n}` runs on a path that depends on untrusted data"));
+                    let d = self.with_path(d, pc, false, span, format!("so it decides whether this `{n}` runs"));
+                    self.push(d.note("robust declassification: an attacker must not decide what gets upgraded").help(format!("move the `{n}` out of the branch: `{n}` the value first, on a path that trusted data decides, then branch on the result")));
                 }
                 let choices = match &v {
                     FVal::Data { choices, .. } => choices.clone(),
@@ -906,11 +1101,9 @@ impl<'a> An<'a> {
                         _ => None,
                     };
                     if l.untrusted && options.is_none() {
-                        let mut d = Diagnostic::error("V0404", args[0].span, "cannot endorse untrusted data that can take unboundedly many values");
-                        if let Some(s) = l.u_src {
-                            d = d.label(s, "untrusted data enters here");
-                        }
-                        self.push(d.note("constrain it first, e.g. `gen c ... as choice[\"archive\", \"reply\"]`, and endorse the choice"));
+                        let d = Diagnostic::error("V0404", args[0].span, "cannot endorse untrusted data that can take unboundedly many values");
+                        let d = self.with_path(d, l, false, args[0].span, "it is endorsed here, but could be any text".to_string());
+                        self.push(d.note("endorsing free text would let an attacker choose any value").help(HELP_QUARANTINE_CHOICE));
                     }
                     let bits = if l.untrusted { options.map(|k| (k.max(1) as f64).log2()).unwrap_or(f64::INFINITY) } else { 0.0 };
                     let key = self.key(span);
@@ -918,19 +1111,17 @@ impl<'a> An<'a> {
                     let c = self.casts.entry(key).or_insert(CastUse { kind: "endorse", span, options, bits: 0.0, times: mult });
                     c.bits = c.bits.max(if bits.is_finite() { bits } else { 0.0 });
                     c.times = c.times.max(mult);
-                    FVal::Data { label: Label { untrusted: false, u_src: None, ..l }, choices }
+                    FVal::Data { label: Label { untrusted: false, u_src: None, u_path: None, ..l }, choices }
                 } else {
                     if l.untrusted {
-                        let mut d = Diagnostic::error("V0407", args[0].span, "cannot declassify untrusted data");
-                        if let Some(s) = l.u_src {
-                            d = d.label(s, "untrusted data enters here");
-                        }
-                        self.push(d.note("an attacker could choose what gets released"));
+                        let d = Diagnostic::error("V0407", args[0].span, "cannot declassify untrusted data");
+                        let d = self.with_path(d, l, false, args[0].span, "it is declassified here".to_string());
+                        self.push(d.note("an attacker could choose what gets released").help("constrain it to a `choice[...]` and `endorse` it first, then declassify the endorsed value: `declassify(endorse(choice))`"));
                     }
                     let key = self.key(span);
                     let mult = self.mult;
                     self.casts.entry(key).or_insert(CastUse { kind: "declassify", span, options: None, bits: 0.0, times: mult });
-                    FVal::Data { label: Label { secret: false, s_src: None, ..l }, choices }
+                    FVal::Data { label: Label { secret: false, s_src: None, s_path: None, ..l }, choices }
                 }
             }
             _ => {
@@ -944,5 +1135,82 @@ impl<'a> An<'a> {
                 FVal::data(l)
             }
         }
+    }
+}
+
+fn for_iter_span(it: &ForIter) -> Span {
+    match it {
+        ForIter::Range(a, b) => a.span.to(b.span),
+        ForIter::Each(e) => e.span,
+    }
+}
+
+// ------------------------------------------------------------------ fixes
+
+/// The quarantine rewrite, as in `docs/information-flow.md` and `examples/inbox_agent.veer`.
+const HELP_QUARANTINE_CHOICE: &str = "read the untrusted text inside a quarantine and endorse a fixed set of options:
+  let (base, pick) = speculate base {
+    let (c, v) = gen base ++ untrusted_text ++ \"Answer:\" max 16 as choice[\"a\", \"b\"]
+    rollback v
+  }
+  let choice = endorse(pick)   // the attacker can only pick \"a\" or \"b\"";
+
+fn help_untrusted_arg(tool: &str, param: &str) -> [String; 2] {
+    [
+        format!(
+            "take `{param}` from trusted input (a literal, a constant, or an entry parameter), or quarantine the untrusted text and endorse one of a fixed set of values:
+  let (base, pick) = speculate base {{
+    let (c, v) = gen base ++ untrusted_text ++ \"{param}?\" max 16 as choice[\"option_a\", \"option_b\"]
+    rollback v
+  }}
+  let r = {tool}(endorse(pick), ...)"
+        ),
+        format!("only if `{param}` is meant to carry untrusted text by design (a reply body that quotes an email, never a recipient, URL or command), declare it `{param}: ... @untrusted` on `{tool}`"),
+    ]
+}
+
+fn help_untrusted_pc(tool: &str) -> String {
+    format!(
+        "decide on trusted data, or quarantine the untrusted text and branch on an endorsed choice:
+  let (base, verdict) = speculate base {{
+    let (c, v) = gen base ++ untrusted_text ++ \"Action:\" max 16 as choice[\"{tool}\", \"skip\"]
+    rollback v
+  }}
+  if endorse(verdict) == \"{tool}\" {{ let r = {tool}(...) }}"
+    )
+}
+
+fn help_untrusted_value() -> &'static str {
+    "take the value from trusted input, or constrain it to a `choice[...]` (inside `speculate { ... rollback v }` if the context must stay clean) and `endorse` it"
+}
+
+fn help_secret_value(untrusted: bool) -> String {
+    if untrusted {
+        "build it from data that never saw the secret, or constrain it to a `choice[...]` and release `declassify(endorse(choice))` with a comment saying why it may leave".to_string()
+    } else {
+        "if releasing it is intended, wrap it in `declassify(...)` and leave a comment saying why it may leave; otherwise keep the secret out of it".to_string()
+    }
+}
+
+fn help_secret_arg(tool: &str, param: &str, untrusted: bool) -> String {
+    if untrusted {
+        format!(
+            "generate `{param}` from a context that never held the secret, or read the secret only inside a quarantine and release a fixed choice:
+  let (base, pick) = speculate base {{
+    let (c, v) = gen base ++ secret_text ++ \"Answer:\" max 16 as choice[\"a\", \"b\"]
+    rollback v
+  }}
+  let r = {tool}(declassify(endorse(pick)))   // say why releasing this choice is fine"
+        )
+    } else {
+        format!("if `{tool}` may see it, release it explicitly: `{tool}(declassify(x))`, with a comment saying why; otherwise remove the secret from what `{param}` is built from")
+    }
+}
+
+fn help_secret_pc(tool: &str, untrusted: bool) -> String {
+    if untrusted {
+        format!("decide whether `{tool}` runs on public data, or constrain the condition to a `choice[...]` and branch on `declassify(endorse(choice))`")
+    } else {
+        format!("decide whether `{tool}` runs on public data, or branch on `declassify(condition)` if revealing it is intended (say why in a comment)")
     }
 }
