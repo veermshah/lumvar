@@ -117,11 +117,8 @@ pub fn call_tool(name: &str, args: &Value) -> Value {
                 Err(e) => return text_result(e, true),
             };
             match name {
-                "lumvar_check" => json_result(check_json(&src, &pol).0),
-                "lumvar_audit" => json_result(match audit_json(&src, entry, &pol) {
-                    Ok((v, _)) => v,
-                    Err(v) => v,
-                }),
+                "lumvar_check" => json_result(check_json(&src, pol).0),
+                "lumvar_audit" => json_result(audit_json(&src, entry, pol)),
                 "lumvar_plan" => json_result(plan_json(&src, entry)),
                 _ => {
                     let run_args: Vec<String> = args

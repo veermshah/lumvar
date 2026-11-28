@@ -5,7 +5,7 @@ Lumvar is a programming language for LLM agents and inference programs. The comp
 ## The loop
 
 1. Write or edit a `.lum` file.
-2. Run `lumvar check FILE --json` (or the MCP tool `lumvar_check`). It returns `ok` plus diagnostics with `code`, `message`, `line`, `column`, `notes` and an `explain` text.
+2. Run `lumvar check FILE --json` (or the MCP tool `lumvar_check`). It returns `ok` plus diagnostics with `code`, `message`, `line`, `column`, `notes`, `help` (concrete fixes) and an `explain` text; security errors also carry `path`, the steps by which the data gets there.
 3. Fix every error. `lumvar explain L0101` explains any code with an example.
 4. If the program calls tools, run `lumvar audit FILE` (MCP: `lumvar_audit`) and make sure every sink is `✓`.
 5. Run it on the deterministic simulator: `lumvar run FILE --stats --mock-tools` (MCP: `lumvar_run`). No GPU or API key needed.

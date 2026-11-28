@@ -638,6 +638,7 @@ dependencies = [
  "lumvar-runtime",
  "lumvar-syntax",
  "lumvar-types",
+ "serde",
  "serde_json",
  "sha2",
 ]
@@ -677,6 +678,9 @@ dependencies = [
 [[package]]
 name = "lumvar-syntax"
 version = "0.2.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "lumvar-types"

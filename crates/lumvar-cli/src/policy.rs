@@ -19,6 +19,7 @@ pub struct PolicyArgs {
 }
 
 /// The policies that apply to one run (outermost first, each with its sha256), merged.
+#[derive(Clone)]
 pub struct PolicyInfo {
     pub files: Vec<(String, String)>,
     pub opts: lumvar_types::policy::FlowOptions,

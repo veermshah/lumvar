@@ -1,43 +1,41 @@
 //! Machine-readable results shared by `--json` output and the MCP server.
 
 use crate::policy::PolicyInfo;
-use lumvar_plan::{human_bytes, plan_fn, plan_program};
+use crate::report::{self, CastRecord, Certificate, Diff, FnSummary, Reach, SinkRecord, SourceHash, ViolationRecord};
+use lumvar_plan::{human_bytes, plan_fn, plan_program, Plan};
 use lumvar_runtime::{sim_engine, Interp, Value};
 use lumvar_syntax::codes::lookup;
-use lumvar_syntax::diag::{Diagnostic, Severity};
+use lumvar_syntax::diag::Diagnostic;
 use lumvar_syntax::Source;
 use lumvar_types::Ty;
 use serde_json::{json, Value as Json};
 
-pub const DOCS: &str = "https://lumvar.veermickey.com";
 
 /// The compact language guide for coding agents (also written to LUMVAR.md by `lumvar init`).
 pub const GUIDE: &str = include_str!("../../../docs/agent-guide.md");
 
+/// One diagnostic as JSON: the [`DiagRecord`](lumvar_syntax::diag::DiagRecord) used by
+/// SARIF and CI (`file`, `start_line`, `help`, `docs_url`, ...) plus fields for coding
+/// agents (`line`, `column`, `source_line`, `explain`).
 pub fn diag_json(d: &Diagnostic, src: &Source) -> Json {
     let (line, col) = src.line_col(d.span.start);
-    let (end_line, end_col) = src.line_col(d.span.end);
-    let info = lookup(d.code);
-    json!({
-        "code": d.code,
-        "severity": match d.severity { Severity::Error => "error", Severity::Warning => "warning" },
-        "title": info.map(|i| i.title),
-        "message": d.message,
-        "line": line + 1,
-        "column": col + 1,
-        "end_line": end_line + 1,
-        "end_column": end_col + 1,
-        "source_line": src.line_text(line),
-        "labels": d.labels.iter().map(|(s, m)| {
-            let (l, c) = src.line_col(s.start);
-            json!({"line": l + 1, "column": c + 1, "message": m})
-        }).collect::<Vec<_>>(),
-        "notes": d.notes,
-        "path": d.path.iter().enumerate().map(|(i, (sp, w))| step_json(src, i, *sp, w)).collect::<Vec<_>>(),
-        "help": d.help,
-        "explain": info.map(|i| i.explanation),
-        "docs": format!("{DOCS}/errors/{}/", d.code.to_lowercase()),
-    })
+    let mut v = serde_json::to_value(d.to_record(src)).unwrap();
+    let pos = |r: &mut Json| {
+        r["line"] = r["start_line"].clone();
+        r["column"] = r["start_column"].clone();
+    };
+    for l in v["labels"].as_array_mut().into_iter().flatten() {
+        pos(l);
+    }
+    for (i, s) in v["path"].as_array_mut().into_iter().flatten().enumerate() {
+        pos(s);
+        s["step"] = json!(i + 1);
+    }
+    v["line"] = json!(line + 1);
+    v["column"] = json!(col + 1);
+    v["source_line"] = json!(src.line_text(line));
+    v["explain"] = json!(lookup(d.code).map(|i| i.explanation));
+    v
 }
 
 /// One numbered step of an exploit path.
@@ -50,69 +48,242 @@ fn diags_json(diags: &[Diagnostic], src: &Source) -> Vec<Json> {
     diags.iter().map(|d| diag_json(d, src)).collect()
 }
 
-/// `lumvar check --json`: type check, information flow and plan, as one object.
-pub fn check_json(src: &Source, pol: &PolicyInfo) -> (Json, bool) {
-    let (p, c, warns) = match lumvar_types::frontend_with(&src.text, &pol.opts) {
-        Ok(x) => x,
-        Err(diags) => return (check_failure(src, &diags), false),
-    };
-    let (plans, pdiags) = plan_program(&p, &c, src);
-    let mut all = warns;
-    all.extend(pdiags);
-    let errors = all.iter().filter(|d| d.is_error()).count();
-    let ok = errors == 0;
-    let v = json!({
-        "file": src.name,
-        "ok": ok,
-        "errors": errors,
-        "warnings": all.len() - errors,
-        "diagnostics": diags_json(&all, src),
-        "functions": c.fn_order.iter().map(|n| {
-            let f = &c.fns[n];
-            json!({"name": n, "params": f.sig.params.iter().map(|(p, t)| format!("{p}: {t}")).collect::<Vec<_>>(), "returns": f.sig.ret.to_string()})
-        }).collect::<Vec<_>>(),
-        "plans": plans.iter().filter(|p| !p.trace.is_empty()).map(|p| json!({
-            "entry": p.entry,
-            "peak_kv_bytes": p.peak_kv_bytes,
-            "peak_kv": human_bytes(p.peak_kv_bytes),
-            "budget_kv_bytes": p.budget_kv_bytes,
-            "prefill_tokens": p.prefill_tokens,
-            "budget_prefill": p.budget_prefill,
-            "decode_tokens": p.decode_tokens,
-        })).collect::<Vec<_>>(),
-    });
-    (v, ok)
+/// One input file and the policy that applies to it.
+pub struct Input {
+    pub src: Source,
+    pub pol: PolicyInfo,
 }
 
-/// `lumvar audit --json`. `Err` carries type errors (the audit needs a well-typed program).
-pub fn audit_json(src: &Source, entry: Option<&str>, pol: &PolicyInfo) -> Result<(Json, usize), Json> {
-    use lumvar_types::flow::analyze_with;
-    let prog = match lumvar_syntax::parse(&src.text) {
-        Ok(p) => p,
-        Err(d) => return Err(check_failure(src, &[d])),
-    };
-    let (ck, diags) = lumvar_types::check(&prog);
-    if diags.iter().any(|d| d.is_error()) {
-        return Err(check_failure(src, &diags));
+/// `lumvar check` on one file: diagnostics (errors, warnings, plan budgets) and plans.
+pub struct CheckedFile {
+    pub src: Source,
+    pub pol: PolicyInfo,
+    pub diags: Vec<Diagnostic>,
+    /// Number of functions checked (0 when the file does not compile).
+    pub fns: usize,
+    /// Each function's signature, for coding agents.
+    pub functions: Vec<Json>,
+    /// Plans that did any work.
+    pub plans: Vec<Plan>,
+}
+
+impl CheckedFile {
+    pub fn errors(&self) -> usize {
+        self.diags.iter().filter(|d| d.is_error()).count()
     }
-    let (report, flow_diags) = analyze_with(&prog, &ck, &pol.opts);
-    let fns: Vec<_> = report
-        .fns
+}
+
+pub fn check_files(inputs: Vec<Input>) -> Vec<CheckedFile> {
+    inputs
+        .into_iter()
+        .map(|Input { src, pol }| match lumvar_types::frontend_with(&src.text, &pol.opts) {
+            Ok((p, c, warns)) => {
+                let (plans, pdiags) = plan_program(&p, &c, &src);
+                let mut diags = warns;
+                diags.extend(pdiags);
+                let functions = c
+                    .fn_order
+                    .iter()
+                    .map(|n| {
+                        let f = &c.fns[n];
+                        json!({"name": n, "params": f.sig.params.iter().map(|(p, t)| format!("{p}: {t}")).collect::<Vec<_>>(), "returns": f.sig.ret.to_string()})
+                    })
+                    .collect();
+                let plans = plans.into_iter().filter(|p| !p.trace.is_empty()).collect();
+                CheckedFile { fns: c.fns.len(), functions, plans, src, pol, diags }
+            }
+            Err(diags) => CheckedFile { src, pol, diags, fns: 0, functions: vec![], plans: vec![] },
+        })
+        .collect()
+}
+
+fn plans_json(plans: &[Plan]) -> Vec<Json> {
+    plans
         .iter()
-        .filter(|f| match entry {
-            Some(e) => f.name == e,
-            None => f.root,
+        .map(|p| {
+            json!({
+                "entry": p.entry,
+                "peak_kv_bytes": p.peak_kv_bytes,
+                "peak_kv": human_bytes(p.peak_kv_bytes),
+                "budget_kv_bytes": p.budget_kv_bytes,
+                "prefill_tokens": p.prefill_tokens,
+                "budget_prefill": p.budget_prefill,
+                "decode_tokens": p.decode_tokens,
+            })
+        })
+        .collect()
+}
+
+fn policy_files_json(pol: &PolicyInfo) -> Vec<Json> {
+    pol.files.iter().map(|(p, h)| json!({"path": p, "sha256": h})).collect()
+}
+
+/// `lumvar check --format json`: every file's diagnostics and plans. With one file the
+/// top level also carries its `file`, `functions` (signatures) and `plans`.
+pub fn check_value(results: &[CheckedFile]) -> (Json, bool) {
+    let errors: usize = results.iter().map(CheckedFile::errors).sum();
+    let total: usize = results.iter().map(|r| r.diags.len()).sum();
+    let mut v = json!({
+        "tool": report::tool_json(),
+        "ok": errors == 0,
+        "errors": errors,
+        "warnings": total - errors,
+        "files": results.iter().map(|r| json!({
+            "file": r.src.name,
+            "ok": r.errors() == 0,
+            "functions": r.fns,
+            "plans": plans_json(&r.plans),
+            "policy": {"files": policy_files_json(&r.pol), "strict": r.pol.opts.strict()},
+        })).collect::<Vec<_>>(),
+        "diagnostics": results.iter().flat_map(|r| r.diags.iter().map(|d| diag_json(d, &r.src))).collect::<Vec<_>>(),
+    });
+    if let [r] = results {
+        v["file"] = json!(r.src.name);
+        v["functions"] = json!(r.functions);
+        v["plans"] = json!(plans_json(&r.plans));
+    }
+    (v, errors == 0)
+}
+
+/// `lumvar check --json` on one source (the MCP `lumvar_check` tool).
+pub fn check_json(src: &Source, pol: PolicyInfo) -> (Json, bool) {
+    check_value(&check_files(vec![Input { src: src.clone(), pol }]))
+}
+
+/// One audited file: the analysis report, or the compile errors that stopped it.
+pub struct AuditedFile {
+    pub src: Source,
+    pub pol: PolicyInfo,
+    pub diags: Vec<Diagnostic>,
+    pub report: Option<lumvar_types::flow::FlowReport>,
+    /// The functions this audit covers (`--entry`, or every root).
+    pub fns: Vec<lumvar_types::flow::FnAudit>,
+}
+
+impl AuditedFile {
+    /// Information-flow violations (0 for a file that did not compile).
+    pub fn violations(&self) -> usize {
+        if self.report.is_some() {
+            self.diags.iter().filter(|d| d.is_error()).count()
+        } else {
+            0
+        }
+    }
+    /// A function's verdict: every sink checks and the file has no violation at all
+    /// (a denied tool or a weakened label voids the certificate even when every sink checks).
+    pub fn fn_ok(&self, f: &lumvar_types::flow::FnAudit) -> bool {
+        self.violations() == 0 && f.sinks.iter().all(|s| s.ok)
+    }
+}
+
+pub struct AuditRun {
+    pub files: Vec<AuditedFile>,
+    pub violations: usize,
+    pub compile_errors: usize,
+    pub cert: Certificate,
+    pub diff: Option<Diff>,
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sink_kind(s: &lumvar_types::flow::SinkUse) -> &'static str {
+    match (s.privileged, s.egress) {
+        (true, true) => "privileged+egress",
+        (true, false) => "privileged",
+        _ => "egress",
+    }
+}
+
+/// Audit every input under its policy and build the certificate (and, with a baseline,
+/// the diff). `Err` only when no input has the requested entry function.
+pub fn run_audit(inputs: Vec<Input>, entry: Option<&str>, base: Option<(&Certificate, &str)>) -> Result<AuditRun, String> {
+    use lumvar_types::flow::analyze_with;
+    let files: Vec<AuditedFile> = inputs
+        .into_iter()
+        .map(|Input { src, pol }| {
+            // Type errors stop the audit of a file; information-flow violations are part of its output.
+            let prog = match lumvar_syntax::parse(&src.text) {
+                Ok(p) => p,
+                Err(d) => return AuditedFile { src, pol, diags: vec![d], report: None, fns: vec![] },
+            };
+            let (ck, diags) = lumvar_types::check(&prog);
+            if diags.iter().any(|d| d.is_error()) {
+                return AuditedFile { src, pol, diags, report: None, fns: vec![] };
+            }
+            let (report, flow_diags) = analyze_with(&prog, &ck, &pol.opts);
+            let fns = report.fns.iter().filter(|f| match entry { Some(e) => f.name == e, None => f.root }).cloned().collect();
+            AuditedFile { src, pol, diags: flow_diags, report: Some(report), fns }
         })
         .collect();
-    if fns.is_empty() {
-        return Err(json!({"file": src.name, "ok": false, "error": format!("no function `{}`", entry.unwrap_or("main"))}));
+    let any_blocked = files.iter().any(|a| a.report.is_none());
+    if files.iter().all(|a| a.fns.is_empty()) && !any_blocked {
+        return Err(format!("no function `{}`", entry.unwrap_or("main")));
     }
-    let line = |s: lumvar_syntax::Span| src.line_col(s.start).0 + 1;
-    let errors = flow_diags.iter().filter(|d| d.is_error()).count();
-    let v: Vec<Json> = fns
-        .iter()
-        .map(|f| {
-            json!({
+    let violations: usize = files.iter().map(AuditedFile::violations).sum();
+    let compile_errors: usize = files.iter().filter(|a| a.report.is_none()).map(|a| a.diags.iter().filter(|d| d.is_error()).count()).sum();
+
+    // The certificate: what was proved, per file and function, and under which policies.
+    let mut cert = Certificate::new();
+    for a in &files {
+        let src = &a.src;
+        let pos = |s: lumvar_syntax::Span| {
+            let (l, c) = src.line_col(s.start);
+            (l + 1, c + 1)
+        };
+        cert.sources.push(SourceHash { file: src.name.clone(), sha256: sha256_hex(src.text.as_bytes()) });
+        for (path, sha) in &a.pol.files {
+            cert.policies.push(SourceHash { file: path.clone(), sha256: sha.clone() });
+        }
+        for f in &a.fns {
+            let reads_untrusted = f.sources.iter().any(|s| s.label.untrusted);
+            let reads_secret = f.sources.iter().any(|s| s.label.secret);
+            cert.functions.push(FnSummary { file: src.name.clone(), function: f.name.clone(), endorsed_bits: f.endorsed_bits, budget_bits: f.budget_bits, ok: a.fn_ok(f) });
+            for s in &f.sinks {
+                let taint = s.args.iter().fold(s.pc, |acc, (_, l)| acc.join(*l));
+                let (line, column) = pos(s.span);
+                cert.sinks.push(SinkRecord {
+                    file: src.name.clone(),
+                    function: f.name.clone(),
+                    tool: s.tool.clone(),
+                    kind: sink_kind(s).into(),
+                    line,
+                    column,
+                    ok: s.ok,
+                    // Conservative: the labels that reach the call, or (through `endorse` and
+                    // `declassify`) the function reads that kind of data and the sink is the matching kind.
+                    reachable_from: Reach { untrusted: taint.untrusted || (reads_untrusted && s.privileged), secret: taint.secret || (reads_secret && s.egress) },
+                });
+            }
+            for c in &f.casts {
+                let (line, column) = pos(c.span);
+                cert.casts.push(CastRecord { file: src.name.clone(), function: f.name.clone(), kind: c.kind.into(), line, column, options: c.options, bits: c.bits, times: c.times, total_bits: c.bits * c.times as f64 });
+            }
+        }
+        for d in a.diags.iter().filter(|d| d.is_error()) {
+            let (line, column) = pos(d.span);
+            cert.violations.push(ViolationRecord { file: src.name.clone(), code: d.code.into(), message: d.message.clone(), line, column });
+        }
+    }
+    cert.finish();
+    let diff = base.map(|(b, name)| report::diff(b, &cert, name));
+    Ok(AuditRun { files, violations, compile_errors, cert, diff })
+}
+
+/// `lumvar audit --format json`. With one file the top level also carries its `file`
+/// and its full `policy` (each tool's effective labels); with several, `policy.files`
+/// lists every policy that applied and `policies` holds each file's.
+pub fn audit_value(run: &AuditRun) -> Json {
+    let mut functions = Vec::new();
+    let mut details = Vec::new();
+    for a in &run.files {
+        let src = &a.src;
+        let line = |s: lumvar_syntax::Span| src.line_col(s.start).0 + 1;
+        for f in &a.fns {
+            functions.push(json!({
+                "file": src.name,
                 "function": f.name,
                 "sources": f.sources.iter().map(|s| json!({"tool": s.tool, "line": line(s.span), "label": label_json(s.label)})).collect::<Vec<_>>(),
                 "sinks": f.sinks.iter().map(|s| json!({
@@ -124,27 +295,58 @@ pub fn audit_json(src: &Source, entry: Option<&str>, pol: &PolicyInfo) -> Result
                 "casts": f.casts.iter().map(|c| json!({"kind": c.kind, "line": line(c.span), "options": c.options, "bits": c.bits, "times": c.times})).collect::<Vec<_>>(),
                 "endorsed_bits": f.endorsed_bits,
                 "budget_bits": f.budget_bits,
-                // Any error (a denied tool, a weakened label) voids the certificate, even when every sink checks.
-                "ok": errors == 0 && f.sinks.iter().all(|s| s.ok),
-            })
-        })
-        .collect();
-    let details: Vec<Json> = flow_diags
-        .iter()
-        .filter(|d| d.is_error())
-        .map(|d| {
-            let (l, c) = src.line_col(d.span.start);
-            json!({
-                "code": d.code, "message": d.message, "file": src.name, "line": l + 1, "col": c + 1,
-                "path": d.path.iter().enumerate().map(|(i, (sp, w))| step_json(src, i, *sp, w)).collect::<Vec<_>>(),
-                "help": d.help,
-            })
-        })
-        .collect();
-    Ok((
-        json!({"file": src.name, "ok": errors == 0, "violations": errors, "violation_details": details, "policy": policy_json(pol, &report.tools), "functions": v, "diagnostics": diags_json(&flow_diags, src)}),
-        errors,
-    ))
+                "ok": a.fn_ok(f),
+            }));
+        }
+        if a.report.is_some() {
+            for d in a.diags.iter().filter(|d| d.is_error()) {
+                let (l, c) = src.line_col(d.span.start);
+                details.push(json!({
+                    "code": d.code, "message": d.message, "file": src.name, "line": l + 1, "col": c + 1,
+                    "path": d.path.iter().enumerate().map(|(i, (sp, w))| step_json(src, i, *sp, w)).collect::<Vec<_>>(),
+                    "help": d.help,
+                }));
+            }
+        }
+    }
+    let policy_of = |a: &AuditedFile| policy_json(&a.pol, a.report.as_ref().map(|r| &r.tools[..]).unwrap_or(&[]));
+    let mut out = json!({
+        "tool": report::tool_json(),
+        "ok": run.violations == 0 && run.compile_errors == 0,
+        "files": run.files.iter().map(|a| a.src.name.clone()).collect::<Vec<_>>(),
+        "violations": run.violations,
+        "errors": run.compile_errors,
+        "functions": functions,
+        "violation_details": details,
+        "diagnostics": run.files.iter().flat_map(|a| a.diags.iter().map(|d| diag_json(d, &a.src))).collect::<Vec<_>>(),
+        "certificate": run.cert,
+    });
+    if let [a] = &run.files[..] {
+        out["file"] = json!(a.src.name);
+        out["policy"] = policy_of(a);
+    } else {
+        let mut all: Vec<Json> = run.files.iter().flat_map(|a| policy_files_json(&a.pol)).collect();
+        all.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_string());
+        all.dedup();
+        out["policy"] = json!({"files": all});
+        out["policies"] = json!(run.files.iter().map(|a| {
+            let mut p = policy_of(a);
+            p["file"] = json!(a.src.name);
+            p
+        }).collect::<Vec<_>>());
+    }
+    if let Some(d) = &run.diff {
+        out["diff"] = serde_json::to_value(d).unwrap();
+    }
+    out
+}
+
+/// `lumvar audit --json` on one source (the MCP `lumvar_audit` tool).
+pub fn audit_json(src: &Source, entry: Option<&str>, pol: PolicyInfo) -> Json {
+    match run_audit(vec![Input { src: src.clone(), pol }], entry, None) {
+        Ok(run) => audit_value(&run),
+        Err(e) => json!({"file": src.name, "ok": false, "error": e}),
+    }
 }
 
 fn check_failure(src: &Source, diags: &[Diagnostic]) -> Json {

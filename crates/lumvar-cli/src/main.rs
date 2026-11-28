@@ -2,6 +2,7 @@ mod core;
 mod init;
 mod mcp;
 mod policy;
+mod report;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -13,8 +14,15 @@ use lumvar_syntax::diag::render_all;
 use lumvar_syntax::Source;
 use policy::{load_policy, policy_human, PolicyArgs};
 
+const EXIT_CODES_HELP: &str = "Exit codes:
+  0  success: no errors, no violations (and, with --fail-on-new, nothing riskier than the baseline)
+  1  diagnostics: compile errors, information-flow violations, or new risk under --fail-on-new
+  2  usage or I/O error (bad arguments, unreadable file, malformed baseline)
+  3  runtime error while running a program (`lumvar run`)";
+
+
 #[derive(Parser)]
-#[command(name = "lumvar", version, about = "Lumvar: a language where LLM contexts are typed, linear values and the compiler proves KV-cache memory, cost, and numeric accuracy.")]
+#[command(name = "lumvar", version, about = "Lumvar: a language where LLM contexts are typed, linear values and the compiler proves KV-cache memory, cost, and numeric accuracy.", after_help = EXIT_CODES_HELP)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -31,14 +39,33 @@ enum EngineKind {
     Anthropic,
 }
 
+/// Output format for `check` and `audit`.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Format {
+    /// Readable text (diagnostics on stderr).
+    Human,
+    /// One JSON document on stdout.
+    Json,
+    /// SARIF 2.1.0 for GitHub code scanning and other SARIF viewers.
+    Sarif,
+    /// Markdown for a pull request comment or job summary (audit only).
+    Markdown,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once; boxing would only obscure the clap derive
 enum Cmd {
-    /// Type-check a program and run the static planner (budgets, context length, splice costs).
+    /// Type-check programs and run the static planner (budgets, context length, splice costs).
+    /// Accepts files and directories (searched recursively for `*.lum`).
+    #[command(after_help = EXIT_CODES_HELP)]
     Check {
-        file: PathBuf,
-        /// Emit machine-readable diagnostics and plans (for coding agents and CI).
-        #[arg(long)]
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum)]
+        format: Option<Format>,
+        /// Same as `--format json` (machine-readable diagnostics and plans, for coding agents and CI).
+        #[arg(long, conflicts_with = "format")]
         json: bool,
         #[command(flatten)]
         policy: PolicyArgs,
@@ -149,14 +176,26 @@ enum Cmd {
     Types { file: PathBuf },
     /// Security audit: which untrusted or secret data can reach which privileged or egress tools,
     /// and how many bits of untrusted influence `endorse` admits. Exits 1 on any violation.
+    /// Accepts files and directories (searched recursively for `*.lum`).
+    #[command(after_help = EXIT_CODES_HELP)]
     Audit {
-        file: PathBuf,
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
         /// Audit only this function (default: every function no other function calls).
         #[arg(long)]
         entry: Option<String>,
-        /// Emit JSON (for CI gates and dashboards).
-        #[arg(long)]
+        /// Output format. JSON includes a deterministic `certificate`.
+        #[arg(long, value_enum)]
+        format: Option<Format>,
+        /// Same as `--format json`.
+        #[arg(long, conflicts_with = "format")]
         json: bool,
+        /// A previous `lumvar audit --format json` output to compare against: report what got riskier.
+        #[arg(long, value_name = "FILE")]
+        baseline: Option<PathBuf>,
+        /// Exit 1 if anything got riskier than the baseline.
+        #[arg(long, requires = "baseline")]
+        fail_on_new: bool,
         #[command(flatten)]
         policy: PolicyArgs,
     },
@@ -169,7 +208,39 @@ enum Cmd {
     },
 }
 
+
+/// Exit quietly when stdout is closed early (`lumvar audit --format json | head`), like other
+/// Unix tools, instead of panicking in `println!`.
+fn quiet_broken_pipe() {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        const SIGPIPE: i32 = 13;
+        const SIG_DFL: usize = 0;
+        // SAFETY: restores the default disposition of SIGPIPE before any other thread exists.
+        unsafe {
+            signal(SIGPIPE, SIG_DFL);
+        }
+    }
+}
+
+/// Write to stdout; a closed pipe ends the process quietly (for platforms without SIGPIPE).
+fn emit(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error: cannot write output: {e}");
+        std::process::exit(2);
+    }
+}
+
 fn main() -> ExitCode {
+    quiet_broken_pipe();
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => code,
@@ -208,13 +279,7 @@ fn frontend_with(src: &Source, opts: &lumvar_types::policy::FlowOptions) -> Resu
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.cmd {
-        Cmd::Check { file, json: true, policy } => {
-            let src = load(&file)?;
-            let pol = load_policy(&file, &policy, None)?;
-            let (v, ok) = core::check_json(&src, &pol);
-            println!("{}", serde_json::to_string_pretty(&v).unwrap());
-            Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
-        }
+        Cmd::Check { paths, format, json, policy } => check(&paths, pick_format(format, json), &policy),
         Cmd::Init { dir, force, no_mcp, no_example } => {
             let done = init::init(&dir, &init::Options { force, mcp: !no_mcp, example: !no_example })?;
             println!("Lumvar is set up for coding agents in {}:\n", dir.display());
@@ -232,39 +297,6 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         Cmd::Mcp => {
             mcp::serve()?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Check { file, json: false, policy } => {
-            let src = load(&file)?;
-            let pol = load_policy(&file, &policy, None)?;
-            let (prog, ck) = match frontend_with(&src, &pol.opts) {
-                Ok(x) => x,
-                Err(c) => return Ok(c),
-            };
-            let (plans, diags) = plan_program(&prog, &ck, &src);
-            if !diags.is_empty() {
-                eprint!("{}", render_all(&diags, &src));
-            }
-            let errors = diags.iter().filter(|d| d.is_error()).count();
-            if errors > 0 {
-                eprintln!("\n{errors} error(s)");
-                return Ok(ExitCode::from(1));
-            }
-            let plans: Vec<_> = plans.into_iter().filter(|p| !p.trace.is_empty()).collect();
-            println!("ok: {} function(s) checked, {} planned", ck.fns.len(), plans.len());
-            for (p, h) in &pol.files {
-                println!("  policy: {p} (sha256 {})", &h[..12]);
-            }
-            if pol.files.is_empty() {
-                println!("  policy: none");
-            }
-            if pol.opts.strict() {
-                println!("  strict mode");
-            }
-            for p in &plans {
-                let budget = p.budget_kv_bytes.map(|b| format!(" / budget {}", human_bytes(b as f64))).unwrap_or_default();
-                println!("  {:<16} peak KV ≤ {}{budget} · prefill ≤ {} tok · decode ≤ {} tok", p.entry, human_bytes(p.peak_kv_bytes), p.prefill_tokens, p.decode_tokens);
-            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Plan { file, entry, json } => {
@@ -285,7 +317,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 eprint!("{}", render_all(&diags, &src));
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&plans).unwrap());
+                print_json(&serde_json::to_value(&plans).unwrap());
             } else {
                 if plans.is_empty() {
                     println!("nothing to plan: add `fn main()` or a function with @budget, or pass --entry");
@@ -309,7 +341,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Audit { file, entry, json, policy } => audit(&file, entry.as_deref(), json, &policy),
+        Cmd::Audit { paths, entry, format, json, baseline, fail_on_new, policy } => audit(&paths, entry.as_deref(), pick_format(format, json), baseline.as_deref(), fail_on_new, &policy),
         Cmd::Explain { code, markdown_dir } => {
             if let Some(dir) = markdown_dir {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -475,99 +507,225 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
-fn audit(file: &Path, entry: Option<&str>, json: bool, policy: &PolicyArgs) -> Result<ExitCode, String> {
-    use lumvar_types::flow::{analyze_with, fmt_bits};
-    let src = load(file)?;
-    let pol = load_policy(file, policy, entry)?;
+fn pick_format(format: Option<Format>, json: bool) -> Format {
     if json {
-        return match core::audit_json(&src, entry, &pol) {
-            Ok((v, n)) => {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap());
-                Ok(if n > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
-            }
-            Err(v) => {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap());
-                Ok(ExitCode::from(1))
-            }
-        };
+        Format::Json
+    } else {
+        format.unwrap_or(Format::Human)
     }
-    // Type errors stop the audit; information-flow violations are part of its output.
-    let prog = match lumvar_syntax::parse(&src.text) {
-        Ok(p) => p,
-        Err(d) => {
-            eprint!("{}", render_all(&[d], &src));
-            return Ok(ExitCode::from(1));
+}
+
+/// The name a file is reported under: the path as given, with `./` removed and `/` separators,
+/// so the same tree audited from the same directory always yields the same names.
+fn display_name(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let mut s = s.as_str();
+    while let Some(r) = s.strip_prefix("./") {
+        s = r;
+    }
+    s.to_string()
+}
+
+/// Expand files and directories into a sorted, de-duplicated list of `*.lum` files.
+/// Directory walks skip hidden directories, `target`, and `node_modules`.
+fn collect_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| format!("cannot read directory {}: {e}", dir.display()))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if p.is_dir() {
+                if name.starts_with('.') || name == "target" || name == "node_modules" {
+                    continue;
+                }
+                walk(&p, out)?;
+            } else if p.extension().map(|e| e == "lum").unwrap_or(false) {
+                out.push(p);
+            }
         }
-    };
-    let (ck, diags) = lumvar_types::check(&prog);
-    if diags.iter().any(|d| d.is_error()) {
-        eprint!("{}", render_all(&diags, &src));
-        return Ok(ExitCode::from(1));
+        Ok(())
     }
-    let (report, flow_diags) = analyze_with(&prog, &ck, &pol.opts);
-    let fns: Vec<_> = report.fns.iter().filter(|f| match entry {
-        Some(e) => f.name == e,
-        None => f.root,
-    }).collect();
-    if fns.is_empty() {
-        return Err(format!("no function `{}`", entry.unwrap_or("main")));
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            let before = out.len();
+            walk(p, &mut out)?;
+            if out.len() == before {
+                return Err(format!("no .lum files under {}", p.display()));
+            }
+        } else if p.exists() {
+            out.push(p.clone());
+        } else {
+            return Err(format!("cannot read {}: no such file or directory", p.display()));
+        }
     }
-    let line = |s: lumvar_syntax::Span| src.line_col(s.start).0 + 1;
-    let errors = flow_diags.iter().filter(|d| d.is_error()).count();
-    {
-        println!("security audit: {}", src.name);
-        println!("{}", policy_human(&pol, &report.tools));
-        for f in &fns {
-            println!("\nfn {}", f.name);
-            if f.sources.is_empty() {
-                println!("  sources   none (no untrusted or secret tool output)");
-            }
-            for s in &f.sources {
-                println!("  source    line {:<4} {:<16} {}", line(s.span), s.tool, s.label.describe());
-            }
-            if f.sinks.is_empty() {
-                println!("  sinks     none (no @privileged or @egress tools called)");
-            }
-            for s in &f.sinks {
-                let kind = match (s.privileged, s.egress) {
-                    (true, true) => "privileged+egress",
-                    (true, false) => "privileged",
-                    _ => "egress",
-                };
-                let args: Vec<String> = s.args.iter().map(|(n, l)| format!("{n}={}", l.describe())).collect();
-                println!("  {} sink    line {:<4} {:<16} {kind}; decided by {}; {}", if s.ok { "✓" } else { "✗" }, line(s.span), s.tool, s.pc.describe(), args.join(", "));
-                for (i, p) in s.path.iter().enumerate() {
-                    println!("              {}. line {:<4} {}", i + 1, line(p.span), p.what);
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(display_name(p)));
+    Ok(out)
+}
+
+/// Read every file and load the policy that applies to it.
+fn load_all(paths: &[PathBuf], policy: &PolicyArgs, entry: Option<&str>) -> Result<Vec<core::Input>, String> {
+    collect_files(paths)?
+        .iter()
+        .map(|p| {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            let pol = load_policy(p, policy, entry)?;
+            Ok(core::Input { src: Source::new(display_name(p), text), pol })
+        })
+        .collect()
+}
+
+fn print_json(v: &serde_json::Value) {
+    emit(&format!("{}\n", serde_json::to_string_pretty(v).unwrap()));
+}
+
+fn check(paths: &[PathBuf], format: Format, policy: &PolicyArgs) -> Result<ExitCode, String> {
+    if format == Format::Markdown {
+        return Err("`--format markdown` is only supported by `lumvar audit`".into());
+    }
+    let results = core::check_files(load_all(paths, policy, None)?);
+    let many = results.len() > 1;
+    let errors: usize = results.iter().map(core::CheckedFile::errors).sum();
+    match format {
+        Format::Json => print_json(&core::check_value(&results).0),
+        Format::Sarif => {
+            let records: Vec<_> = results.iter().flat_map(|r| r.diags.iter().map(|d| d.to_record(&r.src))).collect();
+            print_json(&report::sarif(&records))
+        }
+        _ => {
+            for r in &results {
+                let file_errors = r.errors();
+                if !r.diags.is_empty() {
+                    eprint!("{}", render_all(&r.diags, &r.src));
+                }
+                if file_errors > 0 {
+                    if !many {
+                        eprintln!("\n{file_errors} error(s)");
+                    }
+                    continue;
+                }
+                let name = if many { format!("{}: ", r.src.name) } else { String::new() };
+                println!("ok: {name}{} function(s) checked, {} planned", r.fns, r.plans.len());
+                for (p, h) in &r.pol.files {
+                    println!("  policy: {p} (sha256 {})", &h[..12]);
+                }
+                if r.pol.files.is_empty() {
+                    println!("  policy: none");
+                }
+                if r.pol.opts.strict() {
+                    println!("  strict mode");
+                }
+                for p in &r.plans {
+                    let budget = p.budget_kv_bytes.map(|b| format!(" / budget {}", human_bytes(b as f64))).unwrap_or_default();
+                    println!("  {:<16} peak KV ≤ {}{budget} · prefill ≤ {} tok · decode ≤ {} tok", p.entry, human_bytes(p.peak_kv_bytes), p.prefill_tokens, p.decode_tokens);
                 }
             }
-            for c in &f.casts {
-                match c.kind {
-                    "endorse" => println!(
-                        "  endorse   line {:<4} {} value(s), {} bit(s) x {} run(s)",
-                        line(c.span),
-                        c.options.map(|o| o.to_string()).unwrap_or_else(|| "unbounded".into()),
-                        fmt_bits(c.bits),
-                        c.times
-                    ),
-                    _ => println!("  declassify line {}", line(c.span)),
-                }
-            }
-            // Any error (a denied tool, a weakened label) voids the certificate, even when every sink checks.
-            let ok = errors == 0 && f.sinks.iter().all(|s| s.ok);
-            let budget = f.budget_bits.map(|b| format!(" (budget {b})")).unwrap_or_default();
-            if ok {
-                if f.endorsed_bits > 0.0 {
-                    println!("  verdict   untrusted data steers privileged actions only through {} endorsed bit(s){budget}; no secret data reaches egress", fmt_bits(f.endorsed_bits));
+            if many {
+                let failed = results.iter().filter(|r| r.errors() > 0).count();
+                if errors > 0 {
+                    eprintln!("\n{errors} error(s) in {failed} of {} file(s)", results.len());
                 } else {
-                    println!("  verdict   no untrusted data can influence a privileged action, and no secret data reaches egress");
+                    println!("checked {} file(s)", results.len());
                 }
-            } else {
-                println!("  verdict   VIOLATIONS (see below)");
             }
-        }
-        if !flow_diags.is_empty() {
-            eprint!("\n{}", render_all(&flow_diags, &src));
         }
     }
     Ok(if errors > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+fn audit(paths: &[PathBuf], entry: Option<&str>, format: Format, baseline: Option<&Path>, fail_on_new: bool, policy: &PolicyArgs) -> Result<ExitCode, String> {
+    use lumvar_types::flow::fmt_bits;
+    let base = match baseline {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read baseline {}: {e}", p.display()))?;
+            Some(report::load_baseline(&text).map_err(|e| format!("{}: {e}", p.display()))?)
+        }
+        None => None,
+    };
+    let base_name = baseline.map(display_name).unwrap_or_default();
+    let inputs = load_all(paths, policy, entry)?;
+    let many = inputs.len() > 1;
+    let run = core::run_audit(inputs, entry, base.as_ref().map(|b| (b, base_name.as_str())))?;
+    let (violations, compile_errors) = (run.violations, run.compile_errors);
+    let riskier = run.diff.as_ref().map(|d| d.riskier).unwrap_or(false);
+
+    match format {
+        Format::Json => print_json(&core::audit_value(&run)),
+        Format::Sarif => {
+            let records: Vec<_> = run.files.iter().flat_map(|a| a.diags.iter().map(|d| d.to_record(&a.src))).collect();
+            print_json(&report::sarif(&records))
+        }
+        Format::Markdown => emit(&report::markdown(&run.cert, run.diff.as_ref())),
+        Format::Human => {
+            for a in &run.files {
+                let src = &a.src;
+                if a.report.is_none() {
+                    eprint!("{}", render_all(&a.diags, src));
+                    continue;
+                }
+                let line = |s: lumvar_syntax::Span| src.line_col(s.start).0 + 1;
+                if many && a.fns.is_empty() {
+                    continue;
+                }
+                println!("security audit: {}", src.name);
+                println!("{}", policy_human(&a.pol, &a.report.as_ref().unwrap().tools));
+                for f in &a.fns {
+                    println!("\nfn {}", f.name);
+                    if f.sources.is_empty() {
+                        println!("  sources   none (no untrusted or secret tool output)");
+                    }
+                    for s in &f.sources {
+                        println!("  source    line {:<4} {:<16} {}", line(s.span), s.tool, s.label.describe());
+                    }
+                    if f.sinks.is_empty() {
+                        println!("  sinks     none (no @privileged or @egress tools called)");
+                    }
+                    for s in &f.sinks {
+                        let args: Vec<String> = s.args.iter().map(|(n, l)| format!("{n}={}", l.describe())).collect();
+                        println!("  {} sink    line {:<4} {:<16} {}; decided by {}; {}", if s.ok { "✓" } else { "✗" }, line(s.span), s.tool, core::sink_kind(s), s.pc.describe(), args.join(", "));
+                        for (i, p) in s.path.iter().enumerate() {
+                            println!("              {}. line {:<4} {}", i + 1, line(p.span), p.what);
+                        }
+                    }
+                    for c in &f.casts {
+                        match c.kind {
+                            "endorse" => println!(
+                                "  endorse   line {:<4} {} value(s), {} bit(s) x {} run(s)",
+                                line(c.span),
+                                c.options.map(|o| o.to_string()).unwrap_or_else(|| "unbounded".into()),
+                                fmt_bits(c.bits),
+                                c.times
+                            ),
+                            _ => println!("  declassify line {}", line(c.span)),
+                        }
+                    }
+                    let budget = f.budget_bits.map(|b| format!(" (budget {b})")).unwrap_or_default();
+                    if a.fn_ok(f) {
+                        if f.endorsed_bits > 0.0 {
+                            println!("  verdict   untrusted data steers privileged actions only through {} endorsed bit(s){budget}; no secret data reaches egress", fmt_bits(f.endorsed_bits));
+                        } else {
+                            println!("  verdict   no untrusted data can influence a privileged action, and no secret data reaches egress");
+                        }
+                    } else {
+                        println!("  verdict   VIOLATIONS (see below)");
+                    }
+                }
+                if !a.diags.is_empty() {
+                    eprint!("\n{}", render_all(&a.diags, src));
+                }
+                if many {
+                    println!();
+                }
+            }
+            if many {
+                println!("audited {} file(s): {violations} violation(s), {compile_errors} compile error(s)", run.files.len());
+            }
+            if let Some(d) = &run.diff {
+                print!("{}", report::diff_human(d));
+            }
+        }
+    }
+    let failed = violations > 0 || compile_errors > 0 || (fail_on_new && riskier);
+    Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }

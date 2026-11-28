@@ -117,6 +117,19 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
+// ------------------------------------------------------------------ CI gate: formats, certificate, baseline, exit codes
+
+fn json(s: &str) -> serde_json::Value {
+    serde_json::from_str(s).unwrap_or_else(|e| panic!("not JSON ({e}):\n{s}"))
+}
+
+fn ci_scratch(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
 #[test]
 fn check_json_reports_structured_diagnostics() {
     let dir = tmpdir("checkjson");
@@ -545,4 +558,339 @@ fn variables_named_while_or_loop_still_parse() {
     assert!(!err.contains("[L0003]"), "{err}");
     assert_eq!(code, 0, "{out}\n{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_json_reports_diagnostics_with_positions() {
+    for flag in [&["--format", "json"][..], &["--json"][..]] {
+        let mut args = vec!["check", "tests/ui/budget_exceeded.lum"];
+        args.extend_from_slice(flag);
+        let (code, out, _) = lumvar(&args);
+        assert_eq!(code, 1);
+        let v = json(&out);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["tool"]["name"], "lumvar");
+        let d = &v["diagnostics"][0];
+        assert_eq!(d["file"], "tests/ui/budget_exceeded.lum");
+        assert_eq!(d["code"], "L0200");
+        assert_eq!(d["severity"], "error");
+        assert!(d["start_line"].as_u64().unwrap() >= 1 && d["start_column"].as_u64().unwrap() >= 1);
+        assert!(d["end_line"].as_u64().unwrap() >= d["start_line"].as_u64().unwrap());
+        assert!(d["message"].as_str().unwrap().len() > 3);
+        assert!(d["labels"].is_array() && d["notes"].is_array());
+        assert!(d["help"].as_str().unwrap().contains("lumvar explain L0200"));
+        assert_eq!(d["docs_url"], "https://lumvar.veermickey.com/errors/l0200/");
+    }
+    let (code, out, _) = lumvar(&["check", "examples/hello.lum", "--format", "json"]);
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["errors"], 0);
+    assert!(v["files"][0]["plans"][0]["peak_kv_bytes"].as_f64().unwrap() > 0.0);
+}
+
+fn assert_sarif_shape(v: &serde_json::Value) {
+    assert_eq!(v["version"], "2.1.0");
+    assert!(v["$schema"].as_str().unwrap().contains("sarif"));
+    let runs = v["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    let driver = &runs[0]["tool"]["driver"];
+    assert_eq!(driver["name"], "lumvar");
+    assert_eq!(driver["version"], env!("CARGO_PKG_VERSION"));
+    assert!(driver["informationUri"].as_str().unwrap().starts_with("https://"));
+    let rules = driver["rules"].as_array().unwrap();
+    let (_, list, _) = lumvar(&["explain"]);
+    assert_eq!(rules.len(), list.lines().count(), "one rule per registered code");
+    for r in rules {
+        let id = r["id"].as_str().unwrap();
+        assert!(r["helpUri"].as_str().unwrap().ends_with(&format!("/errors/{}/", id.to_lowercase())));
+        assert!(!r["shortDescription"]["text"].as_str().unwrap().is_empty());
+        let n: u32 = id[1..].parse().unwrap();
+        let tags: Vec<&str> = r["properties"]["tags"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+        if id.starts_with('L') && (400..=429).contains(&n) {
+            let sev: f64 = r["properties"]["security-severity"].as_str().unwrap().parse().unwrap();
+            assert!((0.0..=10.0).contains(&sev) && sev > 0.0, "{id}");
+            assert!(tags.contains(&"security"), "{id}");
+        } else {
+            assert!(r["properties"].get("security-severity").is_none(), "{id}");
+            assert!(!tags.contains(&"security"), "{id}");
+        }
+    }
+    for res in runs[0]["results"].as_array().unwrap() {
+        let id = res["ruleId"].as_str().unwrap();
+        let idx = res["ruleIndex"].as_u64().unwrap() as usize;
+        assert_eq!(rules[idx]["id"], id);
+        assert!(["error", "warning", "note"].contains(&res["level"].as_str().unwrap()));
+        assert!(!res["message"]["text"].as_str().unwrap().is_empty());
+        let loc = &res["locations"][0]["physicalLocation"];
+        assert!(!loc["artifactLocation"]["uri"].as_str().unwrap().starts_with("./"));
+        let reg = &loc["region"];
+        for k in ["startLine", "startColumn", "endLine", "endColumn"] {
+            assert!(reg[k].as_u64().unwrap() >= 1, "{k} must be 1-based: {reg}");
+        }
+    }
+}
+
+#[test]
+fn sarif_output_is_valid_for_code_scanning() {
+    let (code, out, _) = lumvar(&["audit", "tests/ui/flow_injected_recipient.lum", "--format", "sarif"]);
+    assert_eq!(code, 1);
+    let v = json(&out);
+    assert_sarif_shape(&v);
+    let res = &v["runs"][0]["results"][0];
+    assert_eq!(res["ruleId"], "L0400");
+    assert_eq!(res["level"], "error");
+    assert_eq!(res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "tests/ui/flow_injected_recipient.lum");
+    assert!(res["relatedLocations"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+
+    let (code, out, _) = lumvar(&["check", "examples", "tests/ui/max_ctx.lum", "--format", "sarif"]);
+    assert_eq!(code, 1);
+    let v = json(&out);
+    assert_sarif_shape(&v);
+    assert!(v["runs"][0]["results"].as_array().unwrap().iter().any(|r| r["ruleId"] == "L0202"));
+
+    let (code, out, _) = lumvar(&["check", "examples/hello.lum", "--format", "sarif"]);
+    assert_eq!(code, 0);
+    assert!(json(&out)["runs"][0]["results"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn multiple_files_and_directories_aggregate() {
+    let n = examples().len();
+    let (code, out, err) = lumvar(&["check", "examples"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("ok: examples/")).count(), n, "{out}");
+    assert!(out.contains(&format!("checked {n} file(s)")), "{out}");
+
+    let (code, out, err) = lumvar(&["check", "examples", "tests/ui/budget_exceeded.lum", "--format", "json"]);
+    assert_eq!(code, 1, "{err}");
+    let v = json(&out);
+    assert_eq!(v["files"].as_array().unwrap().len(), n + 1);
+    assert!(v["diagnostics"].as_array().unwrap().iter().filter(|d| d["severity"] == "error").all(|d| d["file"] == "tests/ui/budget_exceeded.lum"));
+
+    // Listing a file twice, or a file inside a listed directory, audits it once.
+    let (code, out, _) = lumvar(&["audit", "examples", "examples/inbox_agent.lum", "./examples/inbox_agent.lum", "--format", "json"]);
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(v["files"].as_array().unwrap().len(), n);
+    assert_eq!(v["certificate"]["sources"].as_array().unwrap().len(), n);
+    assert!(v.get("file").is_none(), "`file` is only set for a single-file audit");
+
+    let (code, _, err) = lumvar(&["audit", "examples", "tests/ui/flow_exfiltration.lum"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("[L0402]"), "{err}");
+}
+
+#[test]
+fn audit_certificate_hashes_sources_and_lists_sinks() {
+    use sha2::{Digest, Sha256};
+    let (code, out, _) = lumvar(&["audit", "examples/inbox_agent.lum", "--format", "json"]);
+    assert_eq!(code, 0);
+    let v = json(&out);
+    let cert = &v["certificate"];
+    assert_eq!(cert["compiler"]["name"], "lumvar");
+    assert_eq!(cert["compiler"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(cert["verdict"], "pass");
+    let bytes = std::fs::read(root().join("examples/inbox_agent.lum")).unwrap();
+    let want: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(cert["sources"][0]["file"], "examples/inbox_agent.lum");
+    assert_eq!(cert["sources"][0]["sha256"], want);
+    let sinks = cert["sinks"].as_array().unwrap();
+    let tools: Vec<&str> = sinks.iter().map(|s| s["tool"].as_str().unwrap()).collect();
+    assert_eq!(tools, ["archive", "flag", "send_email"]);
+    assert!(sinks.iter().all(|s| s["line"].as_u64().unwrap() >= 1 && s["column"].as_u64().unwrap() >= 1));
+    assert_eq!(sinks[2]["kind"], "privileged+egress");
+    let casts = cert["casts"].as_array().unwrap();
+    assert_eq!(casts.len(), 1);
+    assert_eq!(casts[0]["kind"], "endorse");
+    assert_eq!(casts[0]["options"], 3);
+    assert!((casts[0]["total_bits"].as_f64().unwrap() - 6.34).abs() < 0.01);
+    // Deterministic: byte-identical across runs, no timestamps.
+    let (_, again, _) = lumvar(&["audit", "examples/inbox_agent.lum", "--format", "json"]);
+    assert_eq!(out, again);
+    assert!(!out.contains("timestamp") && !out.contains("generated_at"));
+
+    let (code, out, _) = lumvar(&["audit", "tests/ui/flow_exfiltration.lum", "--json"]);
+    assert_eq!(code, 1);
+    let cert = &json(&out)["certificate"];
+    assert_eq!(cert["verdict"], "fail");
+    assert_eq!(cert["violations"][0]["code"], "L0402");
+}
+
+/// Two copies of the inbox agent: `base` as shipped, `head` with a second endorse
+/// that drives a second privileged call, and a raised budget so it still passes.
+fn baseline_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let dir = ci_scratch(name);
+    let text = std::fs::read_to_string(root().join("examples/inbox_agent.lum")).unwrap();
+    let head = text.replace("endorse = 8bits", "endorse = 16bits").replace(
+        "    if action == \"flag\" { let r = flag(id) }\n",
+        "    if action == \"flag\" { let r = flag(id) }\n    let again = endorse(verdict)\n    if again == \"keep\" { let r2 = flag(id) }\n",
+    );
+    assert_ne!(head, text);
+    for (sub, body) in [("base", &text), ("head", &head)] {
+        std::fs::create_dir_all(dir.join(sub).join("agents")).unwrap();
+        std::fs::write(dir.join(sub).join("agents/inbox.lum"), body).unwrap();
+    }
+    let (code, out, err) = lumvar_in(&dir.join("base"), &["audit", "agents", "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    std::fs::write(dir.join("base.json"), out).unwrap();
+    (dir.join("head"), dir.join("base.json"))
+}
+
+#[test]
+fn baseline_diff_reports_what_got_riskier() {
+    let (head, base) = baseline_fixture("baseline_diff");
+    let base = base.to_string_lossy().to_string();
+    let (code, out, err) = lumvar_in(&head, &["audit", "agents", "--baseline", &base, "--format", "json"]);
+    assert_eq!(code, 0, "riskier but no violations and no --fail-on-new: {err}");
+    let d = &json(&out)["diff"];
+    assert_eq!(d["riskier"], true);
+    assert_eq!(d["new_casts"].as_array().unwrap().len(), 1);
+    assert_eq!(d["new_casts"][0]["kind"], "endorse");
+    let sinks = d["new_sinks"].as_array().unwrap();
+    assert_eq!(sinks.len(), 1, "{d}");
+    assert_eq!(sinks[0]["tool"], "flag");
+    assert_eq!(sinks[0]["change"], "new");
+    assert_eq!(sinks[0]["reachable_from"]["untrusted"], true);
+    let g = &d["grown_endorsements"][0];
+    assert!(g["after"].as_f64().unwrap() > g["before"].as_f64().unwrap());
+    assert!(d["new_violations"].as_array().unwrap().is_empty());
+
+    let (code, _, _) = lumvar_in(&head, &["audit", "agents", "--baseline", &base, "--fail-on-new"]);
+    assert_eq!(code, 1, "--fail-on-new exits 1 when something got riskier");
+
+    let (code, md, _) = lumvar_in(&head, &["audit", "agents", "--baseline", &base, "--format", "markdown"]);
+    assert_eq!(code, 0);
+    assert!(md.starts_with("## Lumvar security audit"), "{md}");
+    assert!(md.contains("### Riskier than the base branch"), "{md}");
+    assert!(md.contains("| New `endorse` |") && md.contains("| Endorsed bits grew |"), "{md}");
+    assert!(!md.contains('\u{2014}'), "no em dashes");
+
+    let (code, human, _) = lumvar_in(&head, &["audit", "agents", "--baseline", &base]);
+    assert_eq!(code, 0);
+    assert!(human.contains("changes versus baseline") && human.contains("new endorse"), "{human}");
+}
+
+#[test]
+fn baseline_diff_is_quiet_when_nothing_changed() {
+    let (head, base) = baseline_fixture("baseline_same");
+    let base_dir = head.parent().unwrap().join("base");
+    let base = base.to_string_lossy().to_string();
+    let (code, out, err) = lumvar_in(&base_dir, &["audit", "agents", "--baseline", &base, "--fail-on-new", "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(json(&out)["diff"]["riskier"], false);
+    let (_, md, _) = lumvar_in(&base_dir, &["audit", "agents", "--baseline", &base, "--format", "markdown"]);
+    assert!(md.contains("No new risk"), "{md}");
+    // A bare certificate (or an empty one, as the Action writes when the base has no files) is accepted.
+    std::fs::write(head.parent().unwrap().join("empty.json"), r#"{"certificate":{}}"#).unwrap();
+    let (code, _, err) = lumvar_in(&base_dir, &["audit", "agents", "--baseline", "../empty.json", "--fail-on-new"]);
+    assert_eq!(code, 1, "everything is new versus an empty baseline: {err}");
+}
+
+#[test]
+fn exit_codes_are_documented_and_stable() {
+    let (code, out, _) = lumvar(&["--help"]);
+    assert_eq!(code, 0);
+    for line in ["0  success", "1  diagnostics", "2  usage or I/O", "3  runtime"] {
+        assert!(out.contains(line), "--help must document `{line}`\n{out}");
+    }
+    let (_, out, _) = lumvar(&["audit", "--help"]);
+    assert!(out.contains("Exit codes:") && out.contains("--baseline") && out.contains("--fail-on-new"), "{out}");
+
+    // 0: clean.
+    assert_eq!(lumvar(&["check", "examples/hello.lum"]).0, 0);
+    // 1: diagnostics and violations.
+    assert_eq!(lumvar(&["check", "tests/ui/max_ctx.lum"]).0, 1);
+    assert_eq!(lumvar(&["audit", "tests/ui/flow_secret_branch.lum", "--format", "sarif"]).0, 1);
+    // 2: usage and I/O.
+    assert_eq!(lumvar(&["check", "no/such/file.lum"]).0, 2);
+    assert_eq!(lumvar(&["check", "--bogus-flag", "examples/hello.lum"]).0, 2);
+    assert_eq!(lumvar(&["check", "examples/hello.lum", "--format", "markdown"]).0, 2);
+    assert_eq!(lumvar(&["audit", "examples/hello.lum", "--fail-on-new"]).0, 2, "--fail-on-new requires --baseline");
+    assert_eq!(lumvar(&["audit", "examples/hello.lum", "--baseline", "no/such/base.json"]).0, 2);
+    assert_eq!(lumvar(&["audit", "examples/hello.lum", "--baseline", "examples/hello.lum"]).0, 2, "malformed baseline");
+    assert_eq!(lumvar(&["audit", "examples/hello.lum", "--json", "--format", "sarif"]).0, 2, "--json conflicts with --format");
+    // 3: runtime error.
+    let dir = ci_scratch("exit_runtime");
+    std::fs::write(dir.join("div.lum"), "fn main() {\n  let a = 0\n  print(1 / a)\n}\n").unwrap();
+    assert_eq!(lumvar_in(&dir, &["run", "div.lum"]).0, 3);
+}
+
+fn sarif_uri(dir: &std::path::Path, file: &str, workspace: Option<&std::path::Path>) -> serde_json::Value {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lumvar"));
+    cmd.args(["audit", file, "--format", "sarif"]).current_dir(dir).env_remove("GITHUB_WORKSPACE");
+    if let Some(w) = workspace {
+        cmd.env("GITHUB_WORKSPACE", w);
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    json(&String::from_utf8_lossy(&out.stdout))["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"].clone()
+}
+
+#[test]
+fn sarif_uris_are_relative_to_the_workspace_or_absolute_file_uris() {
+    let rel = "tests/ui/flow_injected_recipient.lum";
+    let root = std::fs::canonicalize(root()).unwrap();
+    let want = serde_json::json!({ "uri": rel, "uriBaseId": "%SRCROOT%" });
+    // `../` and absolute paths resolve against the git root.
+    assert_eq!(sarif_uri(&root.join("crates"), &format!("../{rel}"), None), want);
+    assert_eq!(sarif_uri(&root.join("crates"), &root.join(rel).to_string_lossy(), None), want);
+    // $GITHUB_WORKSPACE wins over the git root.
+    assert_eq!(sarif_uri(&root, rel, Some(&root.join("tests"))), serde_json::json!({ "uri": "ui/flow_injected_recipient.lum", "uriBaseId": "%SRCROOT%" }));
+    // Outside every root: an absolute file:// URI with no base.
+    let outside = std::env::temp_dir().join(format!("lumvar-sarif-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::copy(root.join(rel), outside.join("x.lum")).unwrap();
+    let outside = std::fs::canonicalize(&outside).unwrap();
+    if !outside.starts_with(&root) {
+        let loc = sarif_uri(&root, &outside.join("x.lum").to_string_lossy(), None);
+        assert!(loc["uri"].as_str().unwrap().starts_with("file:///"), "{loc}");
+        assert!(loc["uri"].as_str().unwrap().ends_with("/x.lum"), "{loc}");
+        assert!(loc.get("uriBaseId").is_none(), "{loc}");
+    }
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn baseline_diff_ignores_moved_code_and_blames_the_inserted_call() {
+    let dir = ci_scratch("baseline_shift");
+    let text = std::fs::read_to_string(root().join("examples/inbox_agent.lum")).unwrap();
+    // Head: blank lines push everything down, and a new flag() call is inserted above the old ones.
+    let head = text.replace("endorse = 8bits", "endorse = 16bits").replace(
+        "    let action = endorse(verdict)\n",
+        "\n\n\n    let action = endorse(verdict)\n    if action == \"keep\" { let r0 = flag(id) }\n",
+    );
+    let moved = text.replace("fn main() {\n", "\n\n\n\nfn main() {\n");
+    for (sub, body) in [("base", &text), ("head", &head), ("moved", &moved)] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        std::fs::write(dir.join(sub).join("inbox.lum"), body).unwrap();
+    }
+    let (_, out, _) = lumvar_in(&dir.join("base"), &["audit", "inbox.lum", "--format", "json"]);
+    std::fs::write(dir.join("base.json"), out).unwrap();
+    let (code, out, err) = lumvar_in(&dir.join("moved"), &["audit", "inbox.lum", "--baseline", "../base.json", "--fail-on-new", "--format", "json"]);
+    assert_eq!(code, 0, "only moved: {err}");
+    assert_eq!(json(&out)["diff"]["riskier"], false);
+    let (code, out, _) = lumvar_in(&dir.join("head"), &["audit", "inbox.lum", "--baseline", "../base.json", "--fail-on-new", "--format", "json"]);
+    assert_eq!(code, 1);
+    let d = &json(&out)["diff"];
+    let sinks = d["new_sinks"].as_array().unwrap();
+    assert_eq!(sinks.len(), 1, "{d}");
+    let inserted = head.lines().position(|l| l.contains("r0 = flag")).unwrap() + 1;
+    assert_eq!(sinks[0]["line"], inserted, "blames the inserted call, not a shifted one: {d}");
+    assert!(d["new_casts"].as_array().unwrap().is_empty(), "no new endorse site: {d}");
+}
+
+#[test]
+fn certificate_records_the_policy_and_sarif_carries_the_exploit_path() {
+    let (code, out, _) = lumvar(&["audit", "examples/inbox_agent.lum", "--format", "json"]);
+    assert_eq!(code, 0, "{out}");
+    let v = json(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["certificate"]["policies"][0]["file"], "examples/lumvar.policy.toml", "{}", v["certificate"]);
+    assert_eq!(v["certificate"]["policies"][0]["sha256"], v["policy"]["files"][0]["sha256"]);
+    let (_, out, _) = lumvar(&["audit", "tests/ui/flow_injected_recipient.lum", "--format", "sarif"]);
+    let v = json(&out);
+    let flow = &v["runs"][0]["results"][0]["codeFlows"][0]["threadFlows"][0]["locations"];
+    assert!(flow.as_array().unwrap().len() >= 3, "{flow}");
+    assert!(flow[0]["location"]["message"]["text"].as_str().unwrap().contains("untrusted"), "{flow}");
 }
