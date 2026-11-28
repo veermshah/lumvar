@@ -1,0 +1,23 @@
+[package]
+name = "lumvar-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lumvar language: runtime"
+
+[dependencies]
+lumvar-syntax.workspace = true
+lumvar-types.workspace = true
+lumvar-numerics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = { workspace = true, optional = true }
+
+[features]
+default = ["http"]
+http = ["dep:ureq"]
+
+[dev-dependencies]
+lumvar-plan.workspace = true
+proptest.workspace = true

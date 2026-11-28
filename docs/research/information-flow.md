@@ -1,4 +1,4 @@
-# Research note: why Veer's next feature is static information-flow control
+# Research note: why Lumvar's next feature is static information-flow control
 
 *November 2026. This note records the survey behind the information-flow
 feature (see [`docs/information-flow.md`](../information-flow.md)): what was
@@ -6,7 +6,7 @@ read, which gaps it showed, and why this one was chosen.*
 
 ## Method
 
-Veer's code was mapped first (syntax, linear type checker, abstract-interpretation
+Lumvar's code was mapped first (syntax, linear type checker, abstract-interpretation
 planner, sim/HTTP runtime, precision types). Then four surveys ran in parallel
 over 2024 to late-2026 work, reading arXiv abstracts and, where available, full
 text:
@@ -62,7 +62,7 @@ LLM Agents against Prompt Injections*,
   Separation*, [arXiv 2509.25926](https://arxiv.org/abs/2509.25926)).
 * Benchmarks: AgentDojo ([arXiv 2406.13352](https://arxiv.org/abs/2406.13352)).
 
-**Static approaches exist but miss what Veer has.**
+**Static approaches exist but miss what Lumvar has.**
 
 * *Tracking Capabilities for Safer Agents* (Odersky et al.,
   [arXiv 2603.00991](https://arxiv.org/abs/2603.00991)): Scala 3 capture
@@ -76,12 +76,12 @@ LLM Agents against Prompt Injections*,
 
 None of them types the **KV cache**. In an LLM program the context is where
 untrusted text and the model meet, and the operations on it (fork, splice,
-speculate) decide what the model can be influenced by. Veer already makes
+speculate) decide what the model can be influenced by. Lumvar already makes
 contexts linear values, which is exactly what flow-sensitive labelling needs:
 every operation consumes a context and returns a new one, so its label can
 change without aliasing.
 
-## What is new in Veer's design
+## What is new in Lumvar's design
 
 1. **Labels on KV operations.** A context is a chain of segments with cumulative
    labels. `fork` gives independent branches; `gen` treats the model as an
@@ -89,7 +89,7 @@ change without aliasing.
 2. **Splice cannot launder.** Context editing (Leyline, *KV Cache Directives for
    Agentic Inference*, [arXiv 2606.01065](https://arxiv.org/abs/2606.01065))
    keeps the KV that followed an edited span, and that KV attended to the old
-   content. Veer keeps the taint on later segments, and only a splice of the
+   content. Lumvar keeps the taint on later segments, and only a splice of the
    last span removes it. We found no prior work that states this rule.
 3. **`speculate` + `rollback` is a static quarantine.** Rollback restores the
    exact KV state, so the dual-LLM / taint-absorbing-branch pattern becomes a
@@ -100,9 +100,9 @@ change without aliasing.
    Declassification*, CSFW 2004; Cecchetti, Myers and Arden, *Nonmalleable
    Information Flow Control*, CCS 2017). The compiler multiplies log2(options)
    by statically known trip counts and checks `@budget(endorse = N bits)`,
-   alongside the KV and prefill budgets Veer already proves.
+   alongside the KV and prefill budgets Lumvar already proves.
 5. **Checked before any token is spent**, with a machine-readable certificate
-   (`veer audit --json`).
+   (`lumvar audit --json`).
 
 The core typing discipline is classical: Denning's lattice model, the
 Volpano, Smith and Irvine type system (*A Sound Type System for Secure Flow
@@ -112,8 +112,8 @@ POPL 2006).
 
 ## Evidence that it works
 
-* 27 rule tests (`crates/veer-types/tests/flow.rs`) and 9 diagnostic UI tests.
-* **Noninterference property test** (`crates/veer-runtime/tests/noninterference.rs`):
+* 27 rule tests (`crates/lumvar-types/tests/flow.rs`) and 9 diagnostic UI tests.
+* **Noninterference property test** (`crates/lumvar-runtime/tests/noninterference.rs`):
   random programs mixing untrusted/secret tools, contexts, `gen`, `fork`,
   `splice`, `speculate`, branches and loops. Every accepted program is run with
   varied untrusted and secret tool outputs on the sim engine (whose output is a
@@ -138,7 +138,7 @@ something a security or platform team can put in CI and an auditor can read.
 * **Dollar budgets.** Cache reads dominate real agent spend
   (*How Do AI Agents Spend Your Money?*, [arXiv 2604.22750](https://arxiv.org/abs/2604.22750));
   the only dollar-budget type discipline found checks caps at run time and ignores caching
-  (*Token Budgets*, [arXiv 2606.04056](https://arxiv.org/abs/2606.04056)). Veer's
+  (*Token Budgets*, [arXiv 2606.04056](https://arxiv.org/abs/2606.04056)). Lumvar's
   planner already proves prefill, decode and reuse, so `@budget(usd = ...)`
   with cached-input pricing is the natural next step.
 * **FP4 numerics.** Worst-case bounds grow like n while probabilistic rounding
@@ -146,7 +146,7 @@ something a security or platform team can put in CI and an auditor can read.
   the bound's shape (Tseng et al., *Training LLMs with MXFP4*,
   [arXiv 2502.20586](https://arxiv.org/abs/2502.20586); NVIDIA, *Pretraining
   Large Language Models with NVFP4*, [arXiv 2509.25149](https://arxiv.org/abs/2509.25149)).
-  A dual-mode (worst-case plus probabilistic) bound would make Veer's
+  A dual-mode (worst-case plus probabilistic) bound would make Lumvar's
   `@accuracy` contracts usable at real matrix sizes.
 * **Retries and replay.** Typed retry with cost accounting and record/replay
   test engines were the other strong PL-side suggestions.

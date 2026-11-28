@@ -1,0 +1,11 @@
+[package]
+name = "lumvar-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lumvar language: types"
+
+[dependencies]
+lumvar-syntax.workspace = true
+lumvar-numerics.workspace = true
