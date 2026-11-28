@@ -82,7 +82,11 @@ pub fn load_policy(file: &Path, args: &PolicyArgs, entry: Option<&str>) -> Resul
     let mut merged: Option<Policy> = None;
     let mut files = Vec::new();
     for path in discover_policies(file, args.policy.as_deref())? {
-        let shown = cwd.as_ref().and_then(|c| path.strip_prefix(c).ok()).unwrap_or(&path).display().to_string();
+        // Relative paths are shown with `/` on every platform, so audit output and certificates match across OSes.
+        let shown = match cwd.as_ref().and_then(|c| path.strip_prefix(c).ok()) {
+            Some(rel) => rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+            None => path.display().to_string(),
+        };
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read policy {shown}: {e}"))?;
         let text = std::str::from_utf8(&bytes).map_err(|_| format!("policy {shown} is not UTF-8"))?;
         let policy = Policy::from_toml(text).map_err(|e| format!("invalid policy {shown}: {}", e.trim_end()))?;
