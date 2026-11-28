@@ -1,0 +1,7 @@
+// expect: L0424
+// Entry input (for example `lumvar run --arg doc=@file.txt`) is untrusted under
+// this policy; marking it `@trusted` would loosen that.
+tool archive(id: str<=256) -> str<=8
+fn main(doc: str<=256 @trusted) {
+  let r = archive(doc)
+}

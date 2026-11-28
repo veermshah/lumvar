@@ -236,5 +236,6 @@ fn main() {
 | L0116 json schema does not fit | increase `max` |
 | L0400/L0401 untrusted data reaches a privileged tool | read the untrusted text in `speculate ... rollback`, return a `choice`, `endorse` it |
 | L0402/L0403 secret data reaches egress | build the outgoing message only from trusted, public context |
+| L0422/L0423 label loosens the policy, tool not in the policy | a `lumvar.policy.toml` (owned by security, see docs/policy.md) decides which tools are sources and sinks; tighten your code, never edit the policy to silence the error |
 
 Run `lumvar explain CODE` for any other code. The full documentation is at https://lumvar.veermickey.com (docs) and the error index at /errors/.

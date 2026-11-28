@@ -174,6 +174,30 @@ codes! {
 "L0407", "declassifying untrusted data",
 "`declassify(x)` releases secret data as public. If `x` is also untrusted, an attacker could choose what is released (for example an injected instruction asking to summarize a different email), so only trusted values may be declassified.",
 "tool inbox() -> str<=512 @secret\nfn main() {\n  let d = declassify(inbox())\n}";
+
+"L0420", "untrusted parameter on a privileged tool",
+"A parameter of a `@privileged` tool (declared in the program or in `lumvar.policy.toml`) is annotated `@untrusted`. That opt-out would let text an attacker wrote reach a privileged action while `lumvar audit` certifies that no untrusted data influences one, so it is always rejected, with or without a policy. Keep the parameter trusted and `endorse` a constrained choice, or split the tool so that the part taking free text is not privileged.",
+"@privileged tool archive(id: str<=64 @untrusted) -> str<=8\nfn main() { let r = archive(\"1\") }";
+
+"L0421", "secret parameter on an egress tool",
+"A parameter of an `@egress` tool (declared in the program or in `lumvar.policy.toml`) is annotated `@secret`. That opt-out would let secret data leave the program while `lumvar audit` certifies that none reaches egress, so it is always rejected. `declassify` trusted data when releasing it is intended.",
+"@egress tool post(text: str<=64 @secret) -> str<=8\nfn main() { let r = post(\"hi\") }";
+
+"L0422", "inline label loosens the policy",
+"`lumvar.policy.toml` is owned by the security team and merges with the labels written in the program by taking the stricter of the two: code may tighten a label, never loosen it. This label would loosen one, for example `-> str<=256 @trusted` on a tool the policy says returns untrusted data, `@public` on a result the policy says is secret, or `@untrusted` / `@secret` on a parameter the policy lists in `trusted_params` / `public_params`. Remove the label, or ask the policy owner to change the policy.\n\nWith `[tools.read_email]` in the policy (`returns` defaults to untrusted), this is rejected:\n\n    tool read_email(i: int) -> str<=1024 @trusted @secret",
+"";
+
+"L0423", "tool not listed in the policy",
+"The policy's `[defaults] unlisted_tools = \"deny\"` (the default) requires every tool the program declares to have a `[tools.NAME]` entry saying what it returns and whether it is a privileged or egress sink. A new tool cannot be added without the policy owner's review. Add the entry to `lumvar.policy.toml`, or set `unlisted_tools = \"egress\"` to treat unlisted tools as egress sinks with untrusted results. When several policy files apply, a tool listed only by a nearer file is still denied by an outer file that denies unlisted tools.",
+"";
+
+"L0424", "trusted entry parameter under an untrusted-entry policy",
+"The policy sets `[defaults] entry_params = \"untrusted\"` (the default): arguments of an entry function (`main`, the function given with `--entry`, or any function nothing calls) come from outside the program (the host, `lumvar run --arg doc=@file.txt`), so they start untrusted. Annotating one `@trusted` would loosen that. Remove the annotation and `endorse` a constrained choice where a trusted value is needed, or ask the policy owner to set `entry_params = \"trusted\"`. On a function that other functions call, `@trusted` is a requirement checked at each call site and is allowed.",
+"";
+
+"L0425", "policy names an unknown parameter",
+"A `trusted_params` or `public_params` list in `lumvar.policy.toml` names a parameter the tool does not have, usually because the tool's signature changed after the policy was written. A stale entry protects nothing, so the policy must be updated to the tool's current parameters.",
+"";
 }
 
 pub fn lookup(code: &str) -> Option<&'static CodeInfo> {

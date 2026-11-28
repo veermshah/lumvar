@@ -9,3 +9,5 @@ description = "Lumvar language: types"
 [dependencies]
 lumvar-syntax.workspace = true
 lumvar-numerics.workspace = true
+serde.workspace = true
+toml.workspace = true
