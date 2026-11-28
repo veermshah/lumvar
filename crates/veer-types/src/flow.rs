@@ -31,6 +31,8 @@
 //! `@budget(endorse = N bits)`.
 
 use crate::check::{const_eval, Checked, ConstVal};
+pub use crate::policy::FlowOptions;
+use crate::policy::{Sink, ToolPolicy, Trust, Unlisted, POLICY_FILE};
 use crate::ty::Ty;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use veer_syntax::ast::*;
@@ -222,9 +224,40 @@ pub struct FnAudit {
     pub budget_bits: Option<u64>,
 }
 
+/// One effective label and where it came from: `"policy"`, `"inline"`,
+/// `"policy+inline"`, `"policy default"`, `"strict"` or `"default"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub value: bool,
+    pub from: &'static str,
+}
+
+/// The effective labels of a parameter of a tool.
+#[derive(Clone, Debug)]
+pub struct ParamLabels {
+    pub name: String,
+    /// Must receive trusted data.
+    pub trusted: Origin,
+    /// Must receive public data.
+    pub public: Origin,
+}
+
+/// The effective labels of a tool after merging the policy with inline labels.
+#[derive(Clone, Debug)]
+pub struct ToolLabels {
+    pub name: String,
+    pub privileged: Origin,
+    pub egress: Origin,
+    pub returns_untrusted: Origin,
+    pub returns_secret: Origin,
+    pub params: Vec<ParamLabels>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FlowReport {
     pub fns: Vec<FnAudit>,
+    /// Effective labels of every declared tool, in declaration order.
+    pub tools: Vec<ToolLabels>,
 }
 
 // ------------------------------------------------------------------ analysis
@@ -239,6 +272,8 @@ struct Req {
 struct ToolFlow {
     privileged: bool,
     egress: bool,
+    /// Egress only because strict mode treats undeclared tools as egress sinks.
+    strict_egress: bool,
     params: Vec<(String, Req)>,
     ret: Label,
 }
@@ -307,25 +342,282 @@ struct An<'a> {
     casts: BTreeMap<(Vec<Span>, Span), CastUse>,
 }
 
-/// Run the information-flow analysis on a type-checked program.
+/// Run the information-flow analysis on a type-checked program, with inline labels only.
 pub fn analyze(prog: &Program, ck: &Checked) -> (FlowReport, Vec<Diagnostic>) {
+    analyze_with(prog, ck, &FlowOptions::default())
+}
+
+fn origin(policy: bool, inline: bool, value: bool) -> Origin {
+    let from = match (policy, inline) {
+        (true, true) => "policy+inline",
+        (true, false) => "policy",
+        (false, true) => "inline",
+        (false, false) => "default",
+    };
+    Origin { value, from }
+}
+
+/// Compute each tool's effective labels: the stricter of the policy (if any)
+/// and the labels written in the program. Attempts to loosen are diagnostics.
+fn tool_labels(
+    prog: &Program,
+    opts: &FlowOptions,
+) -> (HashMap<String, ToolFlow>, Vec<ToolLabels>, Vec<Diagnostic>) {
+    let policy = opts.policy.as_ref();
+    let strict = opts.strict();
     let mut tools = HashMap::new();
+    let mut out = Vec::new();
+    let mut diags = Vec::new();
     for it in &prog.items {
-        if let Item::Tool(t) = it {
-            let privileged = t.attrs.iter().any(|a| a.name.name == "privileged");
-            let egress = t.attrs.iter().any(|a| a.name.name == "egress");
-            let params = t
-                .params
-                .iter()
-                .map(|p| {
-                    let r = Req { trusted: has(&p.ty, "trusted") || (privileged && !has(&p.ty, "untrusted")), public: has(&p.ty, "public") || (egress && !has(&p.ty, "secret")) };
-                    (p.name.name.clone(), r)
+        let Item::Tool(t) = it else { continue };
+        let n = t.name.name.as_str();
+        let listed = policy.and_then(|p| p.tools.get(n));
+        // What the policy says about this tool, if it covers it at all.
+        let pol: Option<ToolPolicy> = match (policy, listed) {
+            (_, Some(tp)) => Some(tp.clone()),
+            (Some(p), None) => {
+                if p.defaults.unlisted_tools == Unlisted::Deny {
+                    diags.push(
+                        Diagnostic::error("V0423", t.name.span, format!("tool `{n}` is not listed in the policy, and the policy denies unlisted tools"))
+                            .note(format!("the policy owner must add `[tools.{n}]` to {POLICY_FILE} to say what it returns and whether it is a sink")),
+                    );
+                }
+                // Unlisted (denied or not): an egress sink with untrusted, public results.
+                Some(ToolPolicy {
+                    returns: Some(Trust::Untrusted),
+                    secret: Some(false),
+                    sink: Some(Sink::Egress),
+                    ..Default::default()
                 })
-                .collect();
-            let ret = Label { untrusted: !has(&t.ret, "trusted"), secret: has(&t.ret, "secret"), u_src: None, s_src: None };
-            tools.insert(t.name.name.clone(), ToolFlow { privileged, egress, params, ret });
+            }
+            (None, None) => None,
+        };
+        let pol_from = |explicit: bool| {
+            if listed.is_some() && explicit {
+                "policy"
+            } else {
+                "policy default"
+            }
+        };
+        let attr = |a: &str| t.attrs.iter().any(|x| x.name.name == a);
+        let label_span = |te: &TypeExpr, l: &str| {
+            te.labels
+                .iter()
+                .find(|x| x.name == l)
+                .map(|x| x.span)
+                .unwrap_or(te.span)
+        };
+
+        // Sinks: the union of policy and inline.
+        let (in_priv, in_egr) = (attr("privileged"), attr("egress"));
+        let pol_sink = pol.as_ref().map(|p| p.sink.unwrap_or_default());
+        let p_priv = pol_sink.is_some_and(|s| s.privileged());
+        let p_egr = pol_sink.is_some_and(|s| s.egress());
+        let privileged = p_priv || in_priv;
+        let declared_egress = p_egr || in_egr;
+        // Strict mode: an undeclared tool with an argument not marked `@secret` is an egress sink.
+        let strict_egress = strict
+            && pol.is_none()
+            && !declared_egress
+            && t.params.iter().any(|p| !has(&p.ty, "secret"));
+        let egress = declared_egress || strict_egress;
+        let sink_from = |p_val: bool, in_val: bool| match (&pol, in_val) {
+            (Some(_), true) => {
+                if p_val {
+                    "policy+inline"
+                } else {
+                    "inline"
+                }
+            }
+            (Some(p), false) => pol_from(p.sink.is_some()),
+            (None, true) => "inline",
+            (None, false) => "default",
+        };
+        let priv_o = Origin {
+            value: privileged,
+            from: sink_from(p_priv, in_priv),
+        };
+        let egr_o = Origin {
+            value: egress,
+            from: if strict_egress {
+                "strict"
+            } else {
+                sink_from(p_egr, in_egr)
+            },
+        };
+
+        // Results: untrusted unless both sides allow trusted; secret if either side says so.
+        let in_ret_u = if has(&t.ret, "untrusted") {
+            Some(true)
+        } else if has(&t.ret, "trusted") {
+            Some(false)
+        } else {
+            None
+        };
+        let in_ret_s = if has(&t.ret, "secret") {
+            Some(true)
+        } else if has(&t.ret, "public") {
+            Some(false)
+        } else {
+            None
+        };
+        let (ret_u, ret_u_o, ret_s, ret_s_o);
+        match &pol {
+            Some(p) => {
+                let pu = p.returns.unwrap_or(Trust::Untrusted) == Trust::Untrusted;
+                let ps = p.secret.unwrap_or(false);
+                if pu && in_ret_u == Some(false) {
+                    diags.push(
+                        Diagnostic::error("V0422", label_span(&t.ret, "trusted"), format!("`@trusted` would loosen the policy: it says `{n}` returns untrusted data"))
+                            .note("code may tighten the policy's labels but never loosen them; ask the policy owner to set `returns = \"trusted\"` if this tool's output really cannot be influenced by an attacker"),
+                    );
+                }
+                if ps && in_ret_s == Some(false) {
+                    diags.push(
+                        Diagnostic::error("V0422", label_span(&t.ret, "public"), format!("`@public` would loosen the policy: it says `{n}` returns secret data"))
+                            .note("code may tighten the policy's labels but never loosen them"),
+                    );
+                }
+                ret_u = pu || in_ret_u == Some(true);
+                ret_s = ps || in_ret_s == Some(true);
+                let merged = |pv: bool, explicit: bool, inl: Option<bool>| {
+                    let value = pv || inl == Some(true);
+                    let from = match inl {
+                        Some(i) if i == value && pv == value => "policy+inline",
+                        Some(true) if !pv => "inline",
+                        _ => pol_from(explicit),
+                    };
+                    Origin { value, from }
+                };
+                ret_u_o = merged(pu, p.returns.is_some(), in_ret_u);
+                ret_s_o = merged(ps, p.secret.is_some(), in_ret_s);
+            }
+            None => {
+                ret_u = in_ret_u.unwrap_or(true);
+                ret_s = in_ret_s == Some(true);
+                ret_u_o = origin(false, in_ret_u.is_some(), ret_u);
+                ret_s_o = origin(false, in_ret_s.is_some(), ret_s);
+            }
         }
+
+        // Policy parameter lists must name real parameters.
+        if let (Some(tp), Some(_)) = (listed, policy) {
+            for pn in tp.trusted_params.iter().chain(&tp.public_params) {
+                if !t.params.iter().any(|p| &p.name.name == pn) {
+                    diags.push(Diagnostic::error("V0425", t.name.span, format!("the policy names parameter `{pn}` of `{n}`, which has no such parameter")).note("a stale policy entry protects nothing; update the policy to the tool's current signature"));
+                }
+            }
+        }
+
+        let mut params = Vec::new();
+        let mut plabels = Vec::new();
+        for p in &t.params {
+            let pn = p.name.name.as_str();
+            let p_tr = listed.is_some_and(|tp| tp.trusted_params.iter().any(|x| x == pn));
+            let p_pub = listed.is_some_and(|tp| tp.public_params.iter().any(|x| x == pn));
+            let (in_tr, in_untr, in_pub, in_sec) = (
+                has(&p.ty, "trusted"),
+                has(&p.ty, "untrusted"),
+                has(&p.ty, "public"),
+                has(&p.ty, "secret"),
+            );
+            if privileged && in_untr {
+                let whose = if p_priv && !in_priv {
+                    format!("the policy declares `{n}` privileged")
+                } else {
+                    "declared privileged here".to_string()
+                };
+                diags.push(
+                    Diagnostic::error("V0420", label_span(&p.ty, "untrusted"), format!("parameter `{pn}` of privileged tool `{n}` cannot accept untrusted data"))
+                        .label(t.name.span, whose)
+                        .note("an `@untrusted` parameter would let a prompt injection steer a privileged action while `veer audit` certifies that it cannot; `endorse` a constrained choice instead, or split the tool so the untrusted part is not privileged"),
+                );
+            } else if p_tr && in_untr {
+                diags.push(Diagnostic::error("V0422", label_span(&p.ty, "untrusted"), format!("`@untrusted` would loosen the policy: it requires trusted data for parameter `{pn}` of `{n}`")).note("code may tighten the policy's labels but never loosen them"));
+            }
+            if declared_egress && in_sec {
+                let whose = if p_egr && !in_egr {
+                    format!("the policy declares `{n}` egress")
+                } else {
+                    "declared egress here".to_string()
+                };
+                diags.push(
+                    Diagnostic::error("V0421", label_span(&p.ty, "secret"), format!("parameter `{pn}` of egress tool `{n}` cannot accept secret data"))
+                        .label(t.name.span, whose)
+                        .note("a `@secret` parameter would let secret data leave through this tool while `veer audit` certifies that it cannot; `declassify` trusted data if releasing it is intended"),
+                );
+            } else if p_pub && in_sec {
+                diags.push(Diagnostic::error("V0422", label_span(&p.ty, "secret"), format!("`@secret` would loosen the policy: it requires public data for parameter `{pn}` of `{n}`")).note("code may tighten the policy's labels but never loosen them"));
+            }
+            // Requirements are never dropped by an opt-out label: the diagnostics above
+            // reject the opt-out, and the sink check still reports what flows in.
+            let trusted = in_tr || privileged || p_tr;
+            let strict_pub = strict_egress && !in_sec;
+            let public = in_pub || declared_egress || p_pub || strict_pub;
+            let tr_o = if privileged {
+                origin(p_priv || p_tr, in_priv || in_tr, true)
+            } else {
+                origin(p_tr, in_tr || in_untr, trusted)
+            };
+            let pub_o = if declared_egress {
+                Origin {
+                    value: true,
+                    from: egr_o.from,
+                }
+            } else if strict_pub && !in_pub && !p_pub {
+                Origin {
+                    value: true,
+                    from: "strict",
+                }
+            } else {
+                origin(p_pub, in_pub || in_sec, public)
+            };
+            params.push((pn.to_string(), Req { trusted, public }));
+            plabels.push(ParamLabels {
+                name: pn.to_string(),
+                trusted: tr_o,
+                public: pub_o,
+            });
+        }
+        let ret = Label {
+            untrusted: ret_u,
+            secret: ret_s,
+            u_src: None,
+            s_src: None,
+        };
+        tools.insert(
+            n.to_string(),
+            ToolFlow {
+                privileged,
+                egress,
+                strict_egress,
+                params,
+                ret,
+            },
+        );
+        out.push(ToolLabels {
+            name: n.to_string(),
+            privileged: priv_o,
+            egress: egr_o,
+            returns_untrusted: ret_u_o,
+            returns_secret: ret_s_o,
+            params: plabels,
+        });
     }
+    (tools, out, diags)
+}
+
+/// Run the information-flow analysis with a policy and/or strict mode.
+pub fn analyze_with(
+    prog: &Program,
+    ck: &Checked,
+    opts: &FlowOptions,
+) -> (FlowReport, Vec<Diagnostic>) {
+    let (tools, tool_report, tool_diags) = tool_labels(prog, opts);
+    let entry_untrusted = opts
+        .policy
+        .as_ref()
+        .is_some_and(|p| p.defaults.entry_params == Trust::Untrusted);
     let mut an = An {
         prog,
         ck,
@@ -340,6 +632,7 @@ pub fn analyze(prog: &Program, ck: &Checked) -> (FlowReport, Vec<Diagnostic>) {
         sources: BTreeMap::new(),
         casts: BTreeMap::new(),
     };
+    an.diags.extend(tool_diags);
     // Functions that some other function calls are not roots.
     let mut called = HashSet::new();
     for it in &prog.items {
@@ -353,14 +646,26 @@ pub fn analyze(prog: &Program, ck: &Checked) -> (FlowReport, Vec<Diagnostic>) {
             }
         }
     }
-    let mut report = FlowReport::default();
+    let mut report = FlowReport { tools: tool_report, ..Default::default() };
     for name in &ck.fn_order {
         let Some(f) = an.fn_decl(name) else { continue };
         an.sinks.clear();
         an.sources.clear();
         an.casts.clear();
         an.mult = 1;
-        let args: Vec<FVal> = f.params.iter().map(|p| initial(&p.ty)).collect();
+        let root = !called.contains(name);
+        if entry_untrusted && root {
+            for p in &f.params {
+                if has(&p.ty, "trusted") {
+                    let sp = p.ty.labels.iter().find(|l| l.name == "trusted").map(|l| l.span).unwrap_or(p.ty.span);
+                    an.diags.push(
+                        Diagnostic::error("V0424", sp, format!("entry parameter `{}` of `{name}` cannot be marked `@trusted`: the policy treats entry input as untrusted", p.name.name))
+                            .note("entry arguments come from outside the program (the host, `veer run --arg`, a file); `endorse` a constrained choice, or ask the policy owner to set `entry_params = \"trusted\"`"),
+                    );
+                }
+            }
+        }
+        let args: Vec<FVal> = f.params.iter().map(|p| initial(&p.ty, p.name.span, entry_untrusted)).collect();
         an.run_fn(f, args, None, Label::BOTTOM);
         let casts: Vec<CastUse> = an.casts.values().cloned().collect();
         let endorsed_bits: f64 = casts.iter().map(|c| c.bits * c.times as f64).sum();
@@ -397,12 +702,17 @@ pub fn fmt_bits(b: f64) -> String {
 }
 
 /// The value a parameter starts with when its function is analysed as an entry point:
-/// trusted and public unless the type says otherwise.
-fn initial(t: &TypeExpr) -> FVal {
-    let l = Label { untrusted: has(t, "untrusted"), secret: has(t, "secret"), u_src: if has(t, "untrusted") { Some(t.span) } else { None }, s_src: if has(t, "secret") { Some(t.span) } else { None } };
+/// trusted and public unless the type says otherwise. With `entry_untrusted`
+/// (a policy's `entry_params = "untrusted"`), only a `@trusted` parameter starts
+/// trusted; on a function that other functions call, that annotation is a
+/// requirement checked at every call site.
+fn initial(t: &TypeExpr, name: Span, entry_untrusted: bool) -> FVal {
+    let untrusted = has(t, "untrusted") || (entry_untrusted && !has(t, "trusted"));
+    let u_src = if has(t, "untrusted") { Some(t.span) } else if untrusted { Some(name) } else { None };
+    let l = Label { untrusted, secret: has(t, "secret"), u_src, s_src: if has(t, "secret") { Some(t.span) } else { None } };
     match &t.kind {
         TypeExprKind::Ctx(_) => FVal::Ctx(vec![Seg { name: None, kv: l }]),
-        TypeExprKind::Tuple(ts) if !ts.is_empty() => FVal::Tuple(ts.iter().map(|x| initial(x).taint(l)).collect()),
+        TypeExprKind::Tuple(ts) if !ts.is_empty() => FVal::Tuple(ts.iter().map(|x| initial(x, name, false).taint(l)).collect()),
         _ => FVal::data(l),
     }
 }
@@ -844,7 +1154,7 @@ impl<'a> An<'a> {
                 }
                 if req.public && l.secret {
                     ok = false;
-                    let why = if tf.egress { format!("`{n}` is egress") } else { format!("parameter `{pname}` is `@public`") };
+                    let why = if tf.strict_egress { format!("strict mode treats undeclared tool `{n}` as egress") } else if tf.egress { format!("`{n}` is egress") } else { format!("parameter `{pname}` is `@public`") };
                     let mut d = Diagnostic::error("V0402", a.span, format!("argument `{pname}` of `{n}` may contain secret data ({why})"));
                     if let Some(s) = l.s_src {
                         d = d.label(s, "secret data enters here");
@@ -878,7 +1188,7 @@ impl<'a> An<'a> {
                 entry.ok &= ok;
             }
             let src = Label { u_src: if tf.ret.untrusted { Some(span) } else { None }, s_src: if tf.ret.secret { Some(span) } else { None }, ..tf.ret };
-            if (tf.ret.untrusted || tf.ret.secret) && !(tf.privileged || tf.egress) {
+            if (tf.ret.untrusted || tf.ret.secret) && !(tf.privileged || (tf.egress && !tf.strict_egress)) {
                 self.sources.entry(key).or_insert(SourceUse { tool: n.to_string(), span, label: src });
             }
             return FVal::data(src.join(joined));

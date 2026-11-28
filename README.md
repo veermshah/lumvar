@@ -31,9 +31,35 @@ LLM programs (agents, RAG, tree search) are bottlenecked by KV-cache memory and 
 - **Linear contexts.** `Ctx<M>` values are consumed by every operation (`++`, `gen`, `fork`, `splice`, `speculate`, `drop`). Leaks, use-after-free, and ambiguous edits are compile errors.
 - **Static KV planner.** An abstract interpreter proves sound upper bounds on peak KV bytes, prefill and decode tokens, context length, and splice re-prefill cost, and emits the context DAG plus reuse hints. `@budget(kv = …, prefill = …)` is a compile-time contract.
 - **Prompt-injection safety by construction.** Every value is labelled trusted/untrusted and public/secret. Tool output is untrusted; `@privileged` tools only accept trusted data and `@egress` tools never receive secrets. Labels follow the KV cache (a `splice` cannot launder what later tokens attended to; `speculate { ... rollback }` is a static quarantine), and `endorse` admits a constrained `choice` under a bit budget. `veer audit` prints the certificate. See [docs/information-flow.md](docs/information-flow.md).
+- **Security-owned policy.** `lumvar.policy.toml` lets AppSec, not the code author, decide which tools are sources, privileged actions or egress channels. It is deny-by-default (unlisted tools do not compile, entry input is untrusted), merges with inline labels by keeping the stricter of the two, and `veer audit` names the policy's path and sha256 in every certificate. See [docs/policy.md](docs/policy.md).
 - **Precision types.** `Tensor<[64, 32], nvfp4, abs<=…, err<=…>` carries a proven error bound through quantization, matmul, and activations. `@accuracy(rel <= 0.25)` is a compile-time contract across FP8, INT8, MXFP4, and NVFP4.
 
 See the [research survey](https://veer-lang.vercel.app/research/) for the papers behind each feature (SGLang, KVFlow, Leyline, AAFLOW+, transactional KV for speculative decoding, MXFP4/NVFP4 error analyses).
+
+## Security policy
+
+Put the policy next to your agent and require security review for it:
+
+```toml
+# lumvar.policy.toml               (CODEOWNERS: **/lumvar.policy.toml @your-org/appsec)
+[defaults]
+unlisted_tools = "deny"            # a new tool needs an entry here first
+entry_params = "untrusted"         # `veer run --arg doc=@file.txt` is not trusted input
+
+[tools.read_email]
+secret = true                      # returns untrusted unless the policy says otherwise
+
+[tools.send_email]
+sink = "both"                      # privileged and egress
+```
+
+```sh
+veer check agent.veer              # finds lumvar.policy.toml next to the file, then in the cwd
+veer audit agent.veer --json       # the certificate records the policy path and sha256
+veer check agent.veer --strict     # no policy: unlabelled tool arguments are egress sinks
+```
+
+Code may tighten the policy (add `@privileged`, mark a result `@secret`) but never loosen it: `@trusted` on a tool the policy says is untrusted is V0422. Regardless of any policy, an `@untrusted` parameter on a privileged tool (V0420) and a `@secret` parameter on an egress tool (V0421) are rejected, since they made the audit certificate false. [examples/lumvar.policy.toml](examples/lumvar.policy.toml) is the policy the examples are checked against.
 
 ## Layout
 

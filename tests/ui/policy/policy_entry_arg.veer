@@ -1,0 +1,7 @@
+// expect: V0400
+// Entry parameters start untrusted under this policy, so a file passed with
+// `--arg doc=@file.txt` cannot choose what gets archived.
+tool archive(id: str<=256) -> str<=8
+fn main(doc: str<=256) {
+  let r = archive(doc)
+}

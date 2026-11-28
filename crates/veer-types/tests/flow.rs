@@ -302,9 +302,31 @@ fn privileged_tools_reject_secret_free_but_untrusted_bodies() {
 }
 
 #[test]
-fn untrusted_parameters_of_privileged_tools_can_be_opted_in() {
-    ok(r#"@privileged tool reply(thread: str<=16, body: str<=256 @untrusted) -> str<=8
-fn main() { let r = reply("t1", fetch("u")) }"#);
+fn untrusted_parameters_of_privileged_tools_are_rejected() {
+    // An opt-out would make `veer audit` certify something false (V0420).
+    err(
+        r#"@privileged tool reply(thread: str<=16, body: str<=256 @untrusted) -> str<=8
+fn main() { let r = reply("t1", "hi") }"#,
+        "V0420",
+    );
+    // ... and the requirement still holds, so the sink itself is reported too.
+    err(
+        r#"@privileged tool reply(thread: str<=16, body: str<=256 @untrusted) -> str<=8
+fn main() { let r = reply("t1", fetch("u")) }"#,
+        "V0400",
+    );
+}
+
+#[test]
+fn secret_parameters_of_egress_tools_are_rejected() {
+    err(
+        r#"@egress tool upload(blob: str<=256 @secret) -> str<=8
+fn main() { let r = upload("x") }"#,
+        "V0421",
+    );
+    // `@secret` on a parameter of a tool that is not egress is still allowed without a policy.
+    ok(r#"tool summarize_locally(text: str<=512 @secret) -> str<=64
+fn main() { let r = summarize_locally(inbox()) }"#);
 }
 
 #[test]

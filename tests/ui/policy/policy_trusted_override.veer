@@ -1,0 +1,7 @@
+// expect: V0422
+// The policy says read_email returns untrusted data; code cannot loosen that.
+tool read_email(i: int) -> str<=512 @trusted
+tool archive(id: str<=512) -> str<=8
+fn main() {
+  let r = archive(read_email(0))
+}

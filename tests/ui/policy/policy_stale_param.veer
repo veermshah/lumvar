@@ -1,0 +1,6 @@
+// expect: V0425
+// The policy requires `key` to be trusted, but the tool's parameter is `name`.
+tool lookup(name: str<=64) -> str<=64
+fn main() {
+  let r = lookup("bob")
+}

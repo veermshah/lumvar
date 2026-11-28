@@ -1,0 +1,6 @@
+// expect: V0423
+// `shell` is not in the policy, and the policy denies unlisted tools.
+tool shell(cmd: str<=64) -> str<=256
+fn main() {
+  let r = shell("ls")
+}

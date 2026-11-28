@@ -42,16 +42,29 @@ tool lookup(id: str<=16) -> str<=64 @trusted           // a deterministic intern
   a path that untrusted data decides (an `if`, a loop, an early `return`).
 * `@egress`: every argument must be **public**, and the call must not sit on a
   path that secret data decides.
-* A parameter can opt out or in individually: `body: str<=512 @untrusted`
-  allows untrusted text into a privileged tool's body (for example a reply that
-  quotes the email), and `to: str<=64 @trusted` requires trusted data even on a
-  tool that is not privileged.
+* A parameter can opt in individually: `to: str<=64 @trusted` requires trusted
+  data even on a tool that is not privileged, and `text: str<=512 @public`
+  requires public data. Opting out is rejected: `@untrusted` on a parameter of a
+  privileged tool (V0420) or `@secret` on a parameter of an egress tool (V0421)
+  would make `veer audit` certify something false. Split the tool instead, so
+  the part that takes free text is not privileged.
 
 Function parameters, return types and `let` annotations take the same labels.
 `@trusted` / `@public` are requirements on what flows in; `@untrusted` /
-`@secret` are assumptions about what a parameter holds. An entry function's
-unannotated parameters are trusted (they come from your host code); write
-`doc: str<=4096 @untrusted` when they don't.
+`@secret` are assumptions about what a parameter holds. Without a policy, an
+entry function's unannotated parameters are trusted (they come from your host
+code); write `doc: str<=4096 @untrusted` when they don't. A security policy
+makes them untrusted by default.
+
+## Security policy
+
+Inline labels are owned by whoever writes the code. To let a security team own
+them instead, put a `lumvar.policy.toml` next to the program (or pass
+`--policy`). It lists every tool's result labels and sink kind, denies tools it
+does not list, and makes entry input untrusted; the compiler keeps the stricter
+of the policy and the inline labels, so code can tighten but never loosen.
+`--strict` treats unlabelled tool arguments as egress sinks when there is no
+policy. See [policy.md](policy.md).
 
 ## How contexts carry labels
 
@@ -120,6 +133,11 @@ attacker could choose what gets released.
 ```text
 $ veer audit examples/inbox_agent.veer
 security audit: examples/inbox_agent.veer
+policy    examples/lumvar.policy.toml (sha256 086b92d5...); unlisted tools denied, entry params untrusted
+  tool    read_email       not a sink (policy default); returns untrusted (policy); secret (policy+inline)
+  tool    archive          privileged (policy+inline); returns untrusted (policy default)
+  tool    flag             privileged (policy+inline); returns untrusted (policy default)
+  tool    send_email       privileged (policy+inline), egress (policy+inline); returns untrusted (policy default)
 
 fn main
   source    line 27   read_email       untrusted, secret
@@ -170,5 +188,11 @@ and comparing the privileged and egress call logs.
 | V0405 | `endorse` / `declassify` on a path untrusted data decides |
 | V0406 | `@budget(endorse = ...)` exceeded |
 | V0407 | `declassify` of untrusted data |
+| V0420 | `@untrusted` parameter on a privileged tool |
+| V0421 | `@secret` parameter on an egress tool |
+| V0422 | an inline label would loosen the security policy |
+| V0423 | a tool is not listed in a policy that denies unlisted tools |
+| V0424 | `@trusted` entry parameter under a policy with untrusted entry input |
+| V0425 | the policy names a parameter the tool does not have |
 
 `veer explain V0400` prints the full explanation and an example.

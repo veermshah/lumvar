@@ -9,3 +9,5 @@ description = "Veer language: types"
 [dependencies]
 veer-syntax.workspace = true
 veer-numerics.workspace = true
+serde.workspace = true
+toml.workspace = true

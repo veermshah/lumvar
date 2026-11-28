@@ -1,0 +1,8 @@
+// expect: V0420
+// An `@untrusted` parameter on a privileged tool would make `veer audit`
+// certify that no untrusted data steers a privileged action when it can.
+tool fetch(url: str<=64) -> str<=256
+@privileged tool archive(id: str<=256 @untrusted) -> str<=8
+fn main() {
+  let r = archive(fetch("https://example.com/inbox"))
+}
