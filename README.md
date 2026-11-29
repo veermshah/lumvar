@@ -1,6 +1,6 @@
 # Lumvar
 
-[![CI](https://github.com/veermshah/veer/actions/workflows/ci.yml/badge.svg)](https://github.com/veermshah/veer/actions/workflows/ci.yml)
+[![CI](https://github.com/veermshah/lumvar/actions/workflows/ci.yml/badge.svg)](https://github.com/veermshah/lumvar/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/veermshah/veer-site?label=release)](https://github.com/veermshah/veer-site/releases)
 
@@ -173,7 +173,7 @@ Requires the `GH_RELEASES_TOKEN` repository secret (a token with `repo` access t
 
 When a release succeeds, `.github/workflows/publish.yml` downloads its archives, repackages them with `scripts/package.py` (an npm package `lumvar` with one optional dependency per platform, `lumvar-darwin-arm64` and friends, and one PyPI wheel per platform), smoke-tests them, and publishes. It needs credentials once:
 
-- **npm:** a repository secret `NPM_TOKEN` (an npm granular access token with read and write access to packages). After the first publish you can switch to npm trusted publishing for each package (repository `veermshah/veer`, workflow `publish.yml`, environment `npm`) and delete the token.
+- **npm:** a repository secret `NPM_TOKEN` (an npm granular access token with read and write access to packages). After the first publish you can switch to npm trusted publishing for each package (repository `veermshah/lumvar`, workflow `publish.yml`, environment `npm`) and delete the token.
 - **PyPI:** add a pending trusted publisher at pypi.org for project `lumvar` (owner `veermshah`, repository `veer`, workflow `publish.yml`, environment `pypi`). No token needed. A `PYPI_API_TOKEN` secret works too.
 
 To publish an existing release again, run *Publish packages* by hand with its version.

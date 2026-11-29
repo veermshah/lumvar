@@ -18,7 +18,7 @@ import argparse, base64, hashlib, io, json, os, pathlib, re, shutil, stat, sys, 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HOMEPAGE = "https://lumvar.veermickey.com"
-REPO = "https://github.com/veermshah/veer-site"
+REPO = "https://github.com/veermshah/lumvar"
 DESCRIPTION = "Lumvar: a language for LLM agents whose compiler proves prompt-injection safety and KV-cache budgets before anything runs."
 KEYWORDS = ["lumvar", "llm", "agents", "prompt-injection", "ai-security", "compiler", "mcp", "kv-cache", "programming-language"]
 
