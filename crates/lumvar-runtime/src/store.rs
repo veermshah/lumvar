@@ -123,6 +123,16 @@ impl Store {
         Ok(self.ctx(c)?.segs.iter().map(|s| self.segs[s].text.as_str()).collect())
     }
 
+    /// Byte length of the context's leading segment when it is a registered
+    /// prefix (shared, pinned, and the natural system prompt), else 0.
+    pub fn prefix_len(&self, c: CtxId) -> Result<usize, String> {
+        let first = self.ctx(c)?.segs.first().copied();
+        Ok(match first {
+            Some(f) if self.prefixes.values().any(|(_, s)| *s == f) => self.segs[&f].text.len(),
+            _ => 0,
+        })
+    }
+
     pub fn tokens(&self, c: CtxId) -> Result<u64, String> {
         Ok(self.ctx(c)?.segs.iter().map(|s| self.segs[s].tokens).sum())
     }

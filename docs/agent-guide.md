@@ -219,7 +219,7 @@ fn main() {
 ## Running for real
 
 - `lumvar run FILE --stats` uses the `sim` engine: deterministic text, exact memory accounting. The runtime fails closed: a call to a tool with no `--tool` binding is an error unless you pass `--mock-tools` (placeholder results).
-- `lumvar run FILE --engine http --endpoint http://localhost:8000 --dialect vllm` (dialects: `sglang`, `vllm`, `llamacpp`, `openai`). `LUMVAR_API_KEY` or `OPENAI_API_KEY` is sent as a bearer token.
+- `lumvar run FILE --engine http --endpoint http://localhost:8000 --dialect vllm` (dialects: `sglang`, `vllm`, `llamacpp`, `openai`, `openai-chat`). `LUMVAR_API_KEY` or `OPENAI_API_KEY` is sent as a bearer token. `--engine anthropic` runs on Claude with `ANTHROPIC_API_KEY`; hosted models may be declared without KV geometry (`model claude = "claude-sonnet-5-5"`). See docs/providers.md.
 - `--tool search='python search.py'` binds a tool to a command: arguments arrive as a JSON object on stdin (also as `LUMVAR_ARG_<NAME>` environment variables only with `--tool-env-args`); stdout is the result. Each call is killed after `--tool-timeout` seconds (default 60).
 - `--arg doc=@notes.txt` passes entry arguments (from a file with `@`).
 - Exit codes: 0 ok, 1 compile error, 2 usage error, 3 runtime error.

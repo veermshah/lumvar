@@ -61,6 +61,17 @@ pip install lumvar              # or: uv tool install lumvar
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/veermshah/veer-site/releases/latest/download/lumvar-cli-installer.sh | sh
 ```
 
+## Run on your models
+
+The same checked program runs on Claude, OpenAI-compatible chat APIs, or your own SGLang, vLLM or llama.cpp server, with retries, timeouts, prompt caching and provider token usage shown next to the static plan:
+
+```sh
+ANTHROPIC_API_KEY=... lumvar run triage.lum --engine anthropic --stats
+OPENAI_API_KEY=... lumvar run triage.lum --engine http --dialect openai-chat --endpoint https://api.openai.com --stats
+```
+
+Hosted models can be declared without KV geometry (`model claude = "claude-sonnet-5-5"`): token budgets are still proven, KV-byte budgets count only models with declared geometry, and off-script or over-budget output fails closed. Setup, flags and how `--stats` reads: [docs/providers.md](docs/providers.md).
+
 ## Layout
 
 | crate | role |
@@ -69,7 +80,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/veermshah/veer-site/rel
 | `lumvar-numerics` | number formats, bit-exact quantization simulators, sound error-bound algebra |
 | `lumvar-types` | type checker: linearity, token bounds, spans (must/may), speculation, tensor bounds, information flow |
 | `lumvar-plan` | static planner (abstract interpretation over paged KV segments) |
-| `lumvar-runtime` | paged context store, `sim` and OpenAI-compatible `http` engines, interpreter |
+| `lumvar-runtime` | paged context store, `sim`, self-hosted (SGLang, vLLM, llama.cpp) and hosted (Anthropic, OpenAI-compatible chat) engines, interpreter |
 | `lumvar-cli` | the `lumvar` binary: `check`, `plan`, `run`, `types`, `audit`, `explain`, `init`, `guide`, `mcp` |
 
 ## Develop

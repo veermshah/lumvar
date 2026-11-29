@@ -154,15 +154,22 @@ impl Parser {
                     }
                     _ => return self.err("a model identifier string"),
                 };
-                self.expect(&Tok::LBrace, "`{`")?;
                 let mut fields = Vec::new();
+                // `model m = "id"` with no field block declares a hosted API model.
+                if !self.eat(&Tok::LBrace) {
+                    return Ok(Item::Model(ModelDecl { name, hf_id, fields, has_block: false, span: start.to(self.prev_span()) }));
+                }
                 while !self.at(&Tok::RBrace) {
                     let k = self.ident()?;
                     self.expect(&Tok::Colon, "`:`")?;
                     let v = match self.peek().clone() {
                         Tok::Int(n, None) => ModelVal::Int(n, self.bump().span),
                         Tok::Ident(_) => ModelVal::Ident(self.ident()?),
-                        _ => return self.err("an integer or format name"),
+                        Tok::Kw(k @ (Kw::True | Kw::False)) => {
+                            let span = self.bump().span;
+                            ModelVal::Ident(Ident { name: if k == Kw::True { "true".into() } else { "false".into() }, span })
+                        }
+                        _ => return self.err("an integer, `true`/`false` or format name"),
                     };
                     fields.push((k, v));
                     if !self.eat(&Tok::Comma) {
@@ -170,7 +177,7 @@ impl Parser {
                     }
                 }
                 self.expect(&Tok::RBrace, "`}`")?;
-                Ok(Item::Model(ModelDecl { name, hf_id, fields, span: start.to(self.prev_span()) }))
+                Ok(Item::Model(ModelDecl { name, hf_id, fields, has_block: true, span: start.to(self.prev_span()) }))
             }
             Tok::Kw(Kw::Prefix) => {
                 self.bump();
