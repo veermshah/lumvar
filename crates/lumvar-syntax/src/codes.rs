@@ -1,6 +1,34 @@
 //! The single registry of every diagnostic Lumvar can emit.
 //! The docs site's error index is generated from this table (`lumvar explain --all-markdown`).
 
+/// Base URL of the documentation site. Every diagnostic links to
+/// `{DOCS_BASE_URL}/errors/<code lowercased>/`. Change it here (and only here) if the site moves.
+pub const DOCS_BASE_URL: &str = "https://lumvar.veermickey.com";
+
+/// The documentation page for a diagnostic code, e.g. `.../errors/l0400/`.
+pub fn docs_url(code: &str) -> String {
+    format!("{DOCS_BASE_URL}/errors/{}/", code.to_lowercase())
+}
+
+/// Information-flow (security) codes: L0400 through L0429.
+pub fn is_security(code: &str) -> bool {
+    code.strip_prefix('L').and_then(|n| n.parse::<u32>().ok()).map(|n| (400..=429).contains(&n)).unwrap_or(false)
+}
+
+/// GitHub code scanning `security-severity` (a CVSS-like score, 0.0 to 10.0) for a security code.
+pub fn security_severity(code: &str) -> Option<&'static str> {
+    if !is_security(code) {
+        return None;
+    }
+    Some(match code {
+        "L0400" | "L0402" => "9.0",
+        "L0401" | "L0407" => "8.0",
+        "L0403" | "L0404" | "L0405" => "7.5",
+        "L0406" => "6.0",
+        _ => "7.0",
+    })
+}
+
 pub struct CodeInfo {
     pub code: &'static str,
     pub title: &'static str,

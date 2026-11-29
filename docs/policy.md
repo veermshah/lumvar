@@ -36,8 +36,8 @@ root and for any nested one:
 
 Combine it with branch protection ("Require review from Code Owners") and a CI
 step that runs `lumvar audit --require-policy --json` and stores the certificate.
-The certificate's `policy.files` (each path with its sha256) then ties each
-audited build to the exact policy text that was reviewed.
+The output's `policy.files` and the certificate's `policies` (each path with its
+sha256) then tie each audited build to the exact policy text that was reviewed.
 
 ## Where it is found
 
