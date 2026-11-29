@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: veermshah/veer@main          # pin a commit SHA for reproducible builds
+      - uses: veermshah/lumvar@main        # pin a commit SHA for reproducible builds
         with:
           paths: agents                    # files or directories, space separated
           version: latest                  # or a release such as 0.3.0

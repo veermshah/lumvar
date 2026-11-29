@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.3.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/veermshah/veer"
+repository = "https://github.com/veermshah/lumvar"
 homepage = "https://lumvar.veermickey.com"
 authors = ["Veer Shah"]
 
