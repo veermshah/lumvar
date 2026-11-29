@@ -1,5 +1,9 @@
 # Lumvar
 
+[![CI](https://github.com/veermshah/veer/actions/workflows/ci.yml/badge.svg)](https://github.com/veermshah/veer/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/veermshah/veer-site?label=release)](https://github.com/veermshah/veer-site/releases)
+
 **A programming language for LLM agents. The compiler proves, before anything runs, that untrusted text cannot choose privileged actions or leak secrets (prompt-injection safety), and how much KV-cache memory, prefill and decode a program can use.**
 
 Lumvar is meant to be written by coding agents. Start a project for yours in one command:
@@ -31,6 +35,37 @@ fn review(doc: str<=4096) -> str<=384 {
   return summary + " | patch: " + patch
 }
 ```
+
+Here is what the compiler does with an agent that drafts an email reply and sends it. This is `examples/inbox_agent.lum` with the quarantine removed (same model, prefix and tool declarations, so the line numbers below count those too):
+
+```lumvar
+fn main() {
+  let base = open TRIAGE
+  let (base, reply) = gen base ++ "\n<email>\n" ++ read_email(0) ++ "\n</email>\nDraft a reply:" max 128
+  let r = send_email("me@example.com", reply)
+  drop base
+}
+```
+
+`lumvar check` (v0.3.0) rejects it before anything runs. The first of its two errors:
+
+```text
+error[L0400]: argument `body` of `send_email` may be controlled by untrusted data (`send_email` is privileged)
+   --> inbox_leak.lum:10:40
+   |
+10 |   let r = send_email("me@example.com", reply)
+   |                                        ^^^^^ 4. it becomes argument `body` of `send_email`
+    = path: how the data gets here, step by step
+   ::: inbox_leak.lum:9:52
+   |
+ 9 |   let (base, reply) = gen base ++ "\n<email>\n" ++ read_email(0) ++ "\n</email>\nDraft a reply:" max 128
+   |                                                    ^^^^^^^^^^^^^ 1. untrusted text enters here (`read_email`)
+   |                       ^^^ 2. the model reads it, so its reply depends on it (`gen`)
+   |              ^^^^^ 3. it flows into `reply`
+    = note: a prompt injection in that data could choose this value
+```
+
+The second error, L0402, flags that the secret email text would leave through `send_email`, which is an egress tool.
 
 ## Why
 
@@ -152,7 +187,7 @@ Lumvar is licensed under the [GNU Affero General Public License v3.0 or later](L
 
 ### Commercial licensing
 
-Commercial licenses for using or embedding Lumvar without the AGPL's obligations are available from Veer Shah. Contact: https://github.com/veermshah.
+Commercial licenses for using or embedding Lumvar without the AGPL's obligations are available from Veer Shah. Contact: [veermickey@gmail.com](mailto:veermickey@gmail.com).
 
 Contributions are accepted under the contributor license agreement in [CONTRIBUTING.md](CONTRIBUTING.md).
 
