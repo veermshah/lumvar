@@ -70,6 +70,37 @@ pub enum GenConstraint {
     Choice(Vec<String>),
 }
 
+/// Fail closed on a `choice[...]` generation: accept the output only if it is
+/// exactly one of `opts`. The raw output is tried first, then trimmed of
+/// whitespace, then unquoted as a JSON string (how a JSON `enum` constraint
+/// comes back), then unquoted and trimmed; the first exact member of `opts`
+/// wins, so options that themselves have surrounding whitespace or look like
+/// JSON strings still match. Only a member of `opts` is ever returned. A server
+/// that ignores the constraint must not let free text through, because the
+/// compiler's information-flow proof treats a choice as one of finitely many
+/// known strings.
+pub fn enforce_choice(out: &str, opts: &[String]) -> Result<String, String> {
+    let unquote = |s: &str| match serde_json::from_str::<Json>(s) {
+        Ok(Json::String(u)) => Some(u),
+        _ => None,
+    };
+    let mut cands: Vec<String> = vec![out.to_string(), out.trim().to_string()];
+    for u in [unquote(out), unquote(out.trim())].into_iter().flatten() {
+        let t = u.trim().to_string();
+        cands.push(u);
+        cands.push(t);
+    }
+    match cands.iter().find_map(|c| opts.iter().find(|o| *o == c)) {
+        Some(o) => Ok(o.clone()),
+        None => {
+            let shown: String = out.chars().take(80).collect();
+            Err(format!(
+                "model output {shown:?} is not one of the allowed choices {opts:?}; the server did not honor the choice constraint (failing closed)"
+            ))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GenRequest {
     pub max_tokens: u64,
@@ -364,14 +395,7 @@ impl Backend for HttpBackend {
             *self.cached_tokens.get_or_insert(0) += c;
         }
         if let GenConstraint::Choice(opts) = &req.constraint {
-            // Choice via a JSON enum comes back quoted.
-            if let Ok(Json::String(s)) = serde_json::from_str::<Json>(out.trim()) {
-                out = s;
-            }
-            let t = out.trim();
-            if let Some(o) = opts.iter().find(|o| o.as_str() == t) {
-                out = o.clone();
-            }
+            out = enforce_choice(&out, opts)?;
         }
         Ok((out, ctoks))
     }

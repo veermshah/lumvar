@@ -100,6 +100,8 @@ pub fn run(code: &str) -> String {
     let mut eng = sim_engine();
     let mut it = Interp::new(&prog, &ck, &mut eng);
     it.echo = false;
+    // The playground is a simulation with no real tools: answer them with placeholders.
+    it.mock_tools = true;
     let result = it.run("main", vec![]);
     for line in &it.output {
         out.push_str(line);

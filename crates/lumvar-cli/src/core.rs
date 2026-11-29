@@ -177,6 +177,8 @@ pub fn run_sim_json(src: &Source, entry: &str, args: &[String]) -> Json {
     let mut sim = sim_engine();
     let mut it = Interp::new(&prog, &ck, &mut sim);
     it.echo = false;
+    // The MCP run tool is a simulation: unbound tools answer with placeholders.
+    it.mock_tools = true;
     let result = it.run(entry, entry_args);
     let output = std::mem::take(&mut it.output);
     let tool_calls: Vec<Json> = it.tool_log.iter().map(|(t, a)| json!({"tool": t, "args": a})).collect();

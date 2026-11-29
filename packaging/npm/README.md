@@ -14,7 +14,7 @@ This adds `AGENTS.md`, `CLAUDE.md`, `LUMVAR.md` (the whole language in one file)
 npm i -g lumvar
 lumvar check main.lum --json   # diagnostics for agents and CI
 lumvar audit main.lum          # prompt-injection certificate
-lumvar run main.lum --stats    # deterministic simulator, no GPU needed
+lumvar run main.lum --stats --mock-tools   # deterministic simulator, no GPU needed
 lumvar mcp                     # MCP server: lumvar_check, lumvar_audit, lumvar_run, ...
 ```
 

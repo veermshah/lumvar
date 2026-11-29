@@ -28,7 +28,7 @@ fn every_example_checks() {
 #[test]
 fn every_example_runs_within_its_plan() {
     for ex in examples() {
-        let (code, _out, err) = lumvar(&["run", &ex, "--stats"]);
+        let (code, _out, err) = lumvar(&["run", &ex, "--stats", "--mock-tools"]);
         assert_eq!(code, 0, "{ex}\n{err}");
         assert!(!err.contains('✗'), "{ex}: measured exceeded plan\n{err}");
     }
@@ -150,6 +150,12 @@ fn init_sets_up_an_agent_ready_project() {
     assert_eq!(code, 0, "{err}");
     let (code, _, err) = lumvar(&["audit", main.to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
+    // It runs on the simulator with placeholder tools, and fails closed without them.
+    let (code, _, err) = lumvar(&["run", main.to_str().unwrap(), "--stats", "--mock-tools"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = lumvar(&["run", main.to_str().unwrap()]);
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("not bound"), "{err}");
 }
 
 #[test]

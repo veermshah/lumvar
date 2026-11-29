@@ -72,7 +72,7 @@ cook.mkdir(parents=True, exist_ok=True)
 for slug, title, order, intro, notes in EXAMPLES:
     src = (root / "examples" / f"{slug}.lum").read_text().rstrip()
     extra = sh("types", f"examples/{slug}.lum") if slug == "quant_mlp" else sh("plan", f"examples/{slug}.lum", "--entry", "main")
-    run = sh("run", f"examples/{slug}.lum", "--stats")
+    run = sh("run", f"examples/{slug}.lum", "--stats", "--mock-tools")
     notes_md = "\n".join(f"- {n}" for n in notes)
     page = f"""---
 title: "{title}"
@@ -99,7 +99,7 @@ $ lumvar {"types" if slug == "quant_mlp" else "plan"} examples/{slug}.lum{"" if 
 ## Simulated run
 
 ```text
-$ lumvar run examples/{slug}.lum --stats
+$ lumvar run examples/{slug}.lum --stats --mock-tools
 {run}
 ```
 

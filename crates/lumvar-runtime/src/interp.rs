@@ -1,10 +1,11 @@
 //! Tree-walking interpreter for type-checked Lumvar programs.
 
-use crate::engine::{Engine, GenConstraint, GenRequest, JsonShape, ModelRef};
+use crate::engine::{enforce_choice, Engine, GenConstraint, GenRequest, JsonShape, ModelRef};
 use crate::store::{CtxId, ModelGeom};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::time::Duration;
 use lumvar_numerics::tensor::Tensor;
 use lumvar_numerics::Format;
 use lumvar_syntax::ast::*;
@@ -99,10 +100,13 @@ enum Flow {
 
 /// How a declared `tool` is executed.
 pub enum ToolImpl {
-    /// Run a shell command; arguments arrive as a JSON object on stdin (and as
-    /// `LUMVAR_ARG_<name>` environment variables); stdout is the result.
+    /// Run a shell command; arguments arrive as a JSON object on stdin
+    /// (and, only with [`Interp::tool_env_args`], as `LUMVAR_ARG_<name>`
+    /// environment variables); stdout is the result. The call is killed after
+    /// [`Interp::tool_timeout`].
     Command(String),
-    /// Deterministic stand-in used when no command is bound.
+    /// Deterministic placeholder result (`[name result for: args]`). Never used
+    /// implicitly: bind it explicitly, or opt in with [`Interp::mock_tools`].
     Echo,
     /// An in-process implementation (used by embedders and by the noninterference tests).
     Func(Box<dyn FnMut(&[Value]) -> String>),
@@ -119,11 +123,87 @@ pub struct Interp<'a> {
     pub echo: bool,
     /// Every tool call made, in order: (tool, rendered arguments).
     pub tool_log: Vec<(String, Vec<String>)>,
+    /// Answer calls to unbound tools with [`ToolImpl::Echo`] placeholders.
+    /// Off by default: an unbound tool is a runtime error, so a run never acts
+    /// on fake data by accident.
+    pub mock_tools: bool,
+    /// Also pass `Command` tool arguments as `LUMVAR_ARG_<NAME>` environment
+    /// variables. Off by default: a command that interpolates them into a shell
+    /// line is injectable. Arguments always arrive as JSON on stdin.
+    pub tool_env_args: bool,
+    /// Kill a `Command` tool that runs longer than this and fail the run.
+    /// `None` disables the limit. Default: 60 seconds.
+    pub tool_timeout: Option<Duration>,
+    /// `endorse` sites the information-flow analysis of the entry visited,
+    /// keyed by (call path, call span). `Some` is the check for a site that
+    /// untrusted data reaches on that path; `None` means trusted there.
+    endorse_sites: HashMap<(Vec<Span>, Span), Option<EndorseCheck>>,
+    /// Per call span, the union of the checks over every analysed call path:
+    /// applied when the current call path is not one the analysis recorded.
+    endorse_by_span: HashMap<Span, EndorseCheck>,
+    /// The flow analysis, computed once per interpreter (or supplied by the caller).
+    flow_report: Option<Rc<lumvar_types::flow::FlowReport>>,
+    /// Spans of the user-function calls currently executing (matches the flow analysis' call path).
+    call_path: Vec<Span>,
 }
+
+/// What the runtime accepts at an `endorse` site that the analysis saw untrusted data reach.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct EndorseCheck {
+    /// Strings the endorsed value was proved to range over.
+    options: std::collections::BTreeSet<String>,
+    /// Whether a `bool` is accepted (a `bool` has two values, so it needs no set).
+    bool_ok: bool,
+}
+
+impl EndorseCheck {
+    fn accepts(&self, v: &Value) -> bool {
+        match v {
+            Value::Str(s) => self.options.contains(s),
+            Value::Bool(_) => self.bool_ok,
+            _ => false,
+        }
+    }
+
+    fn merge(&mut self, o: &EndorseCheck) {
+        self.options.extend(o.options.iter().cloned());
+        self.bool_ok |= o.bool_ok;
+    }
+
+    fn describe(&self) -> String {
+        let opts: Vec<&String> = self.options.iter().collect();
+        match (opts.is_empty(), self.bool_ok) {
+            (false, false) => format!("one of {opts:?}"),
+            (true, true) => "a bool".into(),
+            (false, true) => format!("one of {opts:?} or a bool"),
+            (true, false) => "nothing (no value was proved safe here)".into(),
+        }
+    }
+}
+
+/// Default for [`Interp::tool_timeout`].
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl<'a> Interp<'a> {
     pub fn new(prog: &'a Program, ck: &'a Checked, engine: &'a mut dyn Engine) -> Self {
-        Interp { prog, ck, engine, tools: HashMap::new(), scopes: vec![], specs: vec![], output: vec![], echo: true, tool_log: vec![] }
+        Interp {
+            prog,
+            ck,
+            engine,
+            tools: HashMap::new(),
+            scopes: vec![],
+            specs: vec![],
+            output: vec![],
+            echo: true,
+            tool_log: vec![],
+            mock_tools: false,
+            tool_env_args: false,
+            tool_timeout: Some(DEFAULT_TOOL_TIMEOUT),
+            endorse_sites: HashMap::new(),
+            endorse_by_span: HashMap::new(),
+            flow_report: None,
+            call_path: vec![],
+        }
     }
 
     pub fn bind_tool(&mut self, name: &str, imp: ToolImpl) {
@@ -150,7 +230,65 @@ impl<'a> Interp<'a> {
             let mr = self.model_ref(&p.model);
             self.engine.register_prefix(&p.name, &mr, &p.text).map_err(|m| RuntimeError { message: m, span: None })?;
         }
+        self.load_endorse_checks(entry);
+        self.call_path.clear();
         self.call_fn(entry, args, Span::default())
+    }
+
+    /// Use an already computed flow analysis of this program (for example the
+    /// one `lumvar audit` printed) instead of analysing it again on the first run.
+    pub fn set_flow_report(&mut self, report: Rc<lumvar_types::flow::FlowReport>) {
+        self.flow_report = Some(report);
+    }
+
+    /// Collect, from the information-flow analysis of `entry`, every `endorse`
+    /// site, with the finite set an untrusted value there was proved to range
+    /// over, so the run can check membership.
+    fn load_endorse_checks(&mut self, entry: &str) {
+        self.endorse_sites.clear();
+        self.endorse_by_span.clear();
+        let report = match &self.flow_report {
+            Some(r) => r.clone(),
+            None => {
+                let r = Rc::new(lumvar_types::flow::analyze(self.prog, self.ck).0);
+                self.flow_report = Some(r.clone());
+                r
+            }
+        };
+        let Some(audit) = report.fns.iter().find(|f| f.name == entry) else { return };
+        for c in audit.casts.iter().filter(|c| c.kind == "endorse") {
+            let check = c.untrusted.then(|| match &c.choices {
+                Some(opts) => EndorseCheck { options: opts.iter().cloned().collect(), bool_ok: false },
+                // Untrusted with no finite set: the analysis only allows this for a bool.
+                None => EndorseCheck { options: Default::default(), bool_ok: true },
+            });
+            if let Some(ch) = &check {
+                self.endorse_by_span.entry(c.span).or_default().merge(ch);
+            }
+            self.endorse_sites.insert((c.calls.clone(), c.span), check);
+        }
+    }
+
+    fn check_endorse(&self, v: &Value, sp: Span) -> R<()> {
+        let check = match self.endorse_sites.get(&(self.call_path.clone(), sp)) {
+            Some(Some(ch)) => ch,
+            // Trusted on this exact call path.
+            Some(None) => return Ok(()),
+            // A call path the analysis did not record: if untrusted data reaches
+            // this site on any path, apply the union of those checks (fail closed).
+            None => match self.endorse_by_span.get(&sp) {
+                Some(ch) => ch,
+                None => return Ok(()),
+            },
+        };
+        if check.accepts(v) {
+            return Ok(());
+        }
+        let shown = match v {
+            Value::Str(s) => format!("{:?}", s.chars().take(80).collect::<String>()),
+            other => other.to_string(),
+        };
+        Err(RuntimeError::at(sp, format!("`endorse` refused {shown}: the compiler proved this value is {}, so the run fails closed", check.describe())))
     }
 
     fn call_fn(&mut self, name: &str, args: Vec<Value>, span: Span) -> R<Value> {
@@ -429,6 +567,12 @@ impl<'a> Interp<'a> {
                 let req = GenRequest { max_tokens, stop, constraint: cons.clone() };
                 let mr = self.model_ref(&model);
                 let (nc, out) = self.engine.gen(&mr, c, &req).map_err(eng)?;
+                // Fail closed whatever the engine: the flow analysis relies on a
+                // choice being one of its listed options.
+                let out = match constraint {
+                    Some(Constraint::Choice(opts)) => enforce_choice(&out, opts).map_err(|m| RuntimeError::at(sp, m))?,
+                    _ => out,
+                };
                 let v = match constraint {
                     Some(Constraint::Json(s)) => {
                         let j: serde_json::Value = serde_json::from_str(out.trim()).map_err(|err| RuntimeError::at(sp, format!("model output is not valid JSON for `{}`: {err}\n  output: {}", s.name, out.chars().take(200).collect::<String>())))?;
@@ -514,7 +658,10 @@ impl<'a> Interp<'a> {
         let n = name.name.as_str();
         if self.ck.fns.contains_key(n) {
             let vals = args.iter().map(|a| self.eval(a)).collect::<R<Vec<_>>>()?;
-            return self.call_fn(n, vals, sp);
+            self.call_path.push(sp);
+            let r = self.call_fn(n, vals, sp);
+            self.call_path.pop();
+            return r;
         }
         if let Some(sig) = self.ck.tools.get(n).cloned() {
             let vals = args.iter().map(|a| self.eval(a)).collect::<R<Vec<_>>>()?;
@@ -547,8 +694,15 @@ impl<'a> Interp<'a> {
                 let b = self.str_of(&args[1])?;
                 Value::Bool(a.contains(&b))
             }
-            // Information-flow casts: checked statically, identity at run time.
-            "endorse" | "declassify" => self.eval(&args[0])?,
+            // Information-flow casts are checked statically. `endorse` of untrusted
+            // data also checks at run time that the value is one the compiler
+            // counted (a choice option or a bool), failing closed otherwise.
+            "endorse" => {
+                let v = self.eval(&args[0])?;
+                self.check_endorse(&v, sp)?;
+                v
+            }
+            "declassify" => self.eval(&args[0])?,
             "to_str" => Value::Str(truncate_tokens(&self.eval(&args[0])?.to_string(), 24)),
             "trim" => Value::Str(self.str_of(&args[0])?.trim().to_string()),
             "rand_uniform" => {
@@ -630,36 +784,228 @@ impl<'a> Interp<'a> {
     fn run_tool(&mut self, name: &str, params: &[(String, Ty)], vals: &[Value]) -> Result<String, String> {
         let args: serde_json::Map<String, serde_json::Value> = params.iter().zip(vals).map(|((k, _), v)| (k.clone(), value_to_json(v))).collect();
         self.tool_log.push((name.to_string(), vals.iter().map(|v| v.to_string()).collect()));
-        match self.tools.get_mut(name).unwrap_or(&mut ToolImpl::Echo) {
+        let mock = self.mock_tools;
+        let imp = match self.tools.get_mut(name) {
+            Some(imp) => imp,
+            None if mock => &mut ToolImpl::Echo,
+            None => {
+                return Err(format!(
+                    "tool `{name}` is not bound to an implementation; bind it with `--tool {name}='<command>'` (or `Interp::bind_tool`), or pass `--mock-tools` to answer every unbound tool with a placeholder"
+                ))
+            }
+        };
+        match imp {
             ToolImpl::Func(f) => Ok(f(vals)),
             ToolImpl::Echo => {
                 let parts: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
                 Ok(format!("[{name} result for: {}]", parts.join(", ")))
             }
             ToolImpl::Command(cmd) => {
-                use std::io::Write;
-                use std::process::{Command, Stdio};
-                let mut c = if cfg!(windows) {
-                    let mut c = Command::new("cmd");
-                    c.args(["/C", cmd]);
-                    c
-                } else {
-                    let mut c = Command::new("sh");
-                    c.args(["-c", cmd]);
-                    c
-                };
-                for ((k, _), v) in params.iter().zip(vals) {
-                    c.env(format!("LUMVAR_ARG_{}", k.to_uppercase()), v.to_string());
-                }
-                let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("tool `{name}`: {e}"))?;
-                child.stdin.take().unwrap().write_all(serde_json::Value::Object(args).to_string().as_bytes()).map_err(|e| e.to_string())?;
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                if !out.status.success() {
-                    return Err(format!("tool `{name}` exited with {}", out.status));
-                }
-                Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+                let cmd = cmd.clone();
+                let env: Vec<(String, String)> = if self.tool_env_args { params.iter().zip(vals).map(|((k, _), v)| (format!("LUMVAR_ARG_{}", k.to_uppercase()), v.to_string())).collect() } else { vec![] };
+                run_command(name, &cmd, serde_json::Value::Object(args).to_string(), &env, self.tool_timeout)
             }
         }
+    }
+}
+
+/// Run one `Command` tool call: JSON arguments on stdin, stdout is the result.
+/// The process (and, on Unix, its whole process group; on Windows, its process
+/// tree) is killed if it outlives `timeout`. On Unix the tool runs in its own
+/// process group so a timeout can kill everything it started; SIGINT, SIGTERM
+/// and SIGHUP sent to this process kill that group too (see `tool_groups`).
+fn run_command(name: &str, cmd: &str, stdin: String, env: &[(String, String)], timeout: Option<Duration>) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Instant;
+    let mut c = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        tool_groups::install();
+        c.process_group(0);
+    }
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("tool `{name}`: {e}"))?;
+    // Registered until this guard drops, so an interrupt kills the tool's group.
+    #[cfg(unix)]
+    let _group = tool_groups::Registered::new(child.id() as i32);
+    // Feed stdin and drain stdout on their own threads so a tool that never
+    // reads its input, or never closes its output, cannot block the run past the deadline.
+    let mut sin = child.stdin.take().expect("piped stdin");
+    std::thread::spawn(move || {
+        let _ = sin.write_all(stdin.as_bytes());
+    });
+    let mut sout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let r = sout.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(r);
+    });
+    let (status, out) = match timeout {
+        None => {
+            let st = child.wait().map_err(|e| format!("tool `{name}`: {e}"))?;
+            (st, rx.recv().map_err(|e| e.to_string())?)
+        }
+        Some(t) => {
+            let deadline = Instant::now() + t;
+            let timed_out = |child: &mut std::process::Child| -> String {
+                kill_tree(child);
+                format!("tool `{name}` timed out after {}s and was killed (raise it with `--tool-timeout <secs>`, 0 for no limit)", t.as_secs_f64())
+            };
+            let st = loop {
+                if let Some(st) = child.try_wait().map_err(|e| format!("tool `{name}`: {e}"))? {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    return Err(timed_out(&mut child));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(r) => (st, r),
+                Err(_) => return Err(timed_out(&mut child)),
+            }
+        }
+    };
+    let out = out.map_err(|e| format!("tool `{name}`: reading output: {e}"))?;
+    if !status.success() {
+        return Err(format!("tool `{name}` exited with {status}"));
+    }
+    Ok(String::from_utf8_lossy(&out).trim_end().to_string())
+}
+
+/// Kill a tool and everything it started.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child leads its own process group (pgid == its pid); kill the whole group.
+        // SAFETY: kill(2) has no memory-safety preconditions.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // `cmd /C` starts the real command as a child; kill the tree while cmd.exe
+        // is still alive (before `child.kill()`), so taskkill can follow parent links.
+        use std::process::{Command, Stdio};
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Process groups of running `Command` tools, and the signal handler that kills
+/// them. A tool runs in its own process group (so a timeout can kill everything
+/// it started), which also means a terminal Ctrl-C reaches only this process.
+/// The handler forwards SIGINT, SIGTERM and SIGHUP as SIGKILL to every running
+/// tool's group, then hands the signal to whatever was installed before (the
+/// default action, which ends the process, unless an embedder set its own).
+/// A signal that was ignored when the first tool started is left ignored.
+#[cfg(unix)]
+pub mod tool_groups {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::Once;
+
+    const SLOTS: usize = 64;
+    #[allow(clippy::declare_interior_mutable_const)]
+    const EMPTY: AtomicI32 = AtomicI32::new(0);
+    static ACTIVE: [AtomicI32; SLOTS] = [EMPTY; SLOTS];
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    #[allow(clippy::declare_interior_mutable_const)]
+    const UNSET: AtomicUsize = AtomicUsize::new(0);
+    static PREV_HANDLER: [AtomicUsize; 3] = [UNSET; 3];
+    static PREV_FLAGS: [AtomicUsize; 3] = [UNSET; 3];
+    static INSTALL: Once = Once::new();
+
+    /// A tool's process group, killed by the handler while registered.
+    pub struct Registered(Option<usize>);
+
+    impl Registered {
+        pub fn new(pgid: i32) -> Self {
+            Registered(ACTIVE.iter().position(|s| s.compare_exchange(0, pgid, Ordering::SeqCst, Ordering::SeqCst).is_ok()))
+        }
+    }
+
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            if let Some(i) = self.0 {
+                ACTIVE[i].store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Whether `pgid` is registered (for tests).
+    pub fn is_registered(pgid: i32) -> bool {
+        ACTIVE.iter().any(|s| s.load(Ordering::SeqCst) == pgid)
+    }
+
+    extern "C" fn on_signal(sig: libc::c_int) {
+        // Only async-signal-safe calls here: atomics, kill, signal, raise.
+        for s in &ACTIVE {
+            let p = s.load(Ordering::SeqCst);
+            if p > 0 {
+                // SAFETY: kill(2) is async-signal-safe.
+                unsafe {
+                    libc::kill(-p, libc::SIGKILL);
+                }
+            }
+        }
+        let Some(i) = SIGNALS.iter().position(|s| *s == sig) else { return };
+        let h = PREV_HANDLER[i].load(Ordering::SeqCst);
+        let flags = PREV_FLAGS[i].load(Ordering::SeqCst) as libc::c_int;
+        // SAFETY: `h` is the handler that was installed before ours (saved by
+        // `install`), called with the signature its flags declare; signal and
+        // raise are async-signal-safe.
+        unsafe {
+            if h == libc::SIG_DFL {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            } else if h != libc::SIG_IGN {
+                if flags & libc::SA_SIGINFO != 0 {
+                    let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) = std::mem::transmute(h);
+                    f(sig, std::ptr::null_mut(), std::ptr::null_mut());
+                } else {
+                    let f: extern "C" fn(libc::c_int) = std::mem::transmute(h);
+                    f(sig);
+                }
+            }
+        }
+    }
+
+    /// Install the handler once per process (before the first tool starts).
+    pub fn install() {
+        INSTALL.call_once(|| {
+            for (i, &sig) in SIGNALS.iter().enumerate() {
+                // SAFETY: plain sigaction(2) calls on zero-initialised structs.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 || old.sa_sigaction == libc::SIG_IGN {
+                        continue;
+                    }
+                    PREV_HANDLER[i].store(old.sa_sigaction, Ordering::SeqCst);
+                    PREV_FLAGS[i].store(old.sa_flags as usize, Ordering::SeqCst);
+                    let mut new: libc::sigaction = std::mem::zeroed();
+                    new.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+                    new.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut new.sa_mask);
+                    libc::sigaction(sig, &new, std::ptr::null_mut());
+                }
+            }
+        });
     }
 }
 
@@ -747,4 +1093,51 @@ fn binary(op: BinOp, x: Value, y: Value) -> Result<Value, String> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::sim_engine;
+
+    #[test]
+    fn endorse_checks_membership_per_call_path() {
+        let src = r#"
+model m = "org/model-1" { layers: 2, kv_heads: 2, head_dim: 16 }
+prefix SYS: m = "Pick."
+tool read(i: int) -> str<=64
+fn pick(c: Ctx<m>) -> (Ctx<m>, str<=8) {
+  let (c, v) = gen c ++ read(0) max 8 as choice["a", "b"]
+  return (c, endorse(v))
+}
+fn main() {
+  let (c, w) = pick(open SYS)
+  drop c
+}
+"#;
+        let (prog, ck, _) = lumvar_types::frontend(src).unwrap();
+        let mut eng = sim_engine();
+        let mut it = Interp::new(&prog, &ck, &mut eng);
+        it.load_endorse_checks("main");
+        let untrusted: Vec<_> = it.endorse_sites.iter().filter_map(|(k, v)| v.clone().map(|c| (k.clone(), c))).collect();
+        assert_eq!(untrusted.len(), 1);
+        let ((path, site), check) = untrusted[0].clone();
+        assert_eq!(path.len(), 1, "keyed by the call from main");
+        assert_eq!(check.options.iter().cloned().collect::<Vec<_>>(), vec!["a".to_string(), "b".to_string()]);
+        assert!(!check.bool_ok);
+        it.call_path = path;
+        assert!(it.check_endorse(&Value::Str("a".into()), site).is_ok());
+        let err = it.check_endorse(&Value::Str("rm -rf /".into()), site).unwrap_err();
+        assert!(err.message.contains("`endorse` refused \"rm -rf /\""), "{}", err.message);
+        assert!(it.check_endorse(&Value::Bool(true), site).is_err());
+        // A call path the analysis did not record still gets the union of the
+        // checks at that site, so a key mismatch cannot fail open.
+        it.call_path = vec![Span::default()];
+        assert!(it.check_endorse(&Value::Str("b".into()), site).is_ok());
+        assert!(it.check_endorse(&Value::Str("anything".into()), site).is_err());
+        // The analysis is computed once and reused by later runs.
+        let r = it.flow_report.clone().unwrap();
+        it.load_endorse_checks("main");
+        assert!(Rc::ptr_eq(&r, it.flow_report.as_ref().unwrap()));
+    }
 }
