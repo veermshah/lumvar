@@ -1,0 +1,18 @@
+# Policy for the UI tests in this directory (discovered next to each file).
+[defaults]
+unlisted_tools = "deny"
+entry_params = "untrusted"
+
+[tools.read_email]
+returns = "untrusted"
+secret = true
+
+[tools.fetch]
+sink = "egress"
+
+[tools.archive]
+sink = "privileged"
+
+[tools.lookup]
+returns = "trusted"
+trusted_params = ["key"]

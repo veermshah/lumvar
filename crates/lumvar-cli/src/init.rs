@@ -30,7 +30,7 @@ description: Write, check, audit and run Lumvar (.lum) programs, the language fo
 2. After every edit: `lumvar check <file> --json`. Fix each diagnostic; `lumvar explain <CODE>` explains it.
 3. Tools: output is untrusted by default. Consequential tools are `@privileged`, outgoing ones `@egress`. When untrusted text must influence an action, read it inside `speculate ... { rollback v }`, constrain `v` with `as choice[...]`, then `endorse(v)` under `@budget(endorse = Nbits)`.
 4. Before finishing: `lumvar audit <file>` must show only ✓ sinks, then `lumvar run <file> --stats --mock-tools`.
-5. Never mark data an attacker can write as `@trusted` to make an error go away.
+5. Never mark data an attacker can write as `@trusted` to make an error go away. If a `lumvar.policy.toml` applies, it decides which tools are sources and sinks; do not edit it to silence an error.
 
 Prefer the `lumvar_*` MCP tools when they are available: they return the same JSON.
 "#;

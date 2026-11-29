@@ -1,5 +1,6 @@
 //! Machine-readable results shared by `--json` output and the MCP server.
 
+use crate::policy::PolicyInfo;
 use lumvar_plan::{human_bytes, plan_fn, plan_program};
 use lumvar_runtime::{sim_engine, Interp, Value};
 use lumvar_syntax::codes::lookup;
@@ -42,8 +43,8 @@ fn diags_json(diags: &[Diagnostic], src: &Source) -> Vec<Json> {
 }
 
 /// `lumvar check --json`: type check, information flow and plan, as one object.
-pub fn check_json(src: &Source) -> (Json, bool) {
-    let (p, c, warns) = match lumvar_types::frontend(&src.text) {
+pub fn check_json(src: &Source, pol: &PolicyInfo) -> (Json, bool) {
+    let (p, c, warns) = match lumvar_types::frontend_with(&src.text, &pol.opts) {
         Ok(x) => x,
         Err(diags) => return (check_failure(src, &diags), false),
     };
@@ -76,8 +77,8 @@ pub fn check_json(src: &Source) -> (Json, bool) {
 }
 
 /// `lumvar audit --json`. `Err` carries type errors (the audit needs a well-typed program).
-pub fn audit_json(src: &Source, entry: Option<&str>) -> Result<(Json, usize), Json> {
-    use lumvar_types::flow::analyze;
+pub fn audit_json(src: &Source, entry: Option<&str>, pol: &PolicyInfo) -> Result<(Json, usize), Json> {
+    use lumvar_types::flow::analyze_with;
     let prog = match lumvar_syntax::parse(&src.text) {
         Ok(p) => p,
         Err(d) => return Err(check_failure(src, &[d])),
@@ -86,7 +87,7 @@ pub fn audit_json(src: &Source, entry: Option<&str>) -> Result<(Json, usize), Js
     if diags.iter().any(|d| d.is_error()) {
         return Err(check_failure(src, &diags));
     }
-    let (report, flow_diags) = analyze(&prog, &ck);
+    let (report, flow_diags) = analyze_with(&prog, &ck, &pol.opts);
     let fns: Vec<_> = report
         .fns
         .iter()
@@ -114,12 +115,13 @@ pub fn audit_json(src: &Source, entry: Option<&str>) -> Result<(Json, usize), Js
                 "casts": f.casts.iter().map(|c| json!({"kind": c.kind, "line": line(c.span), "options": c.options, "bits": c.bits, "times": c.times})).collect::<Vec<_>>(),
                 "endorsed_bits": f.endorsed_bits,
                 "budget_bits": f.budget_bits,
-                "ok": f.sinks.iter().all(|s| s.ok),
+                // Any error (a denied tool, a weakened label) voids the certificate, even when every sink checks.
+                "ok": errors == 0 && f.sinks.iter().all(|s| s.ok),
             })
         })
         .collect();
     Ok((
-        json!({"file": src.name, "ok": errors == 0, "violations": errors, "functions": v, "diagnostics": diags_json(&flow_diags, src)}),
+        json!({"file": src.name, "ok": errors == 0, "violations": errors, "policy": policy_json(pol, &report.tools), "functions": v, "diagnostics": diags_json(&flow_diags, src)}),
         errors,
     ))
 }
@@ -131,6 +133,30 @@ fn check_failure(src: &Source, diags: &[Diagnostic]) -> Json {
 
 pub fn label_json(l: lumvar_types::flow::Label) -> Json {
     json!({ "trusted": !l.untrusted, "public": !l.secret })
+}
+
+fn origin_json(o: lumvar_types::flow::Origin) -> Json {
+    json!({ "value": o.value, "from": o.from })
+}
+
+/// The `policy` object of `lumvar audit --json`: which policy applied and each tool's effective labels.
+pub fn policy_json(pol: &PolicyInfo, tools: &[lumvar_types::flow::ToolLabels]) -> Json {
+    use lumvar_types::policy::{Trust, Unlisted};
+    let p = pol.opts.policy.as_ref();
+    json!({
+        "files": pol.files.iter().map(|(p, h)| json!({"path": p, "sha256": h})).collect::<Vec<_>>(),
+        "strict": pol.opts.strict(),
+        "unlisted_tools": p.map(|p| match p.unlisted_tools() { Unlisted::Deny => "deny", Unlisted::Egress => "egress" }),
+        "entry_params": match p.map(|p| p.entry_params()) { Some(Trust::Untrusted) => "untrusted", _ => "trusted" },
+        "tools": tools.iter().map(|t| json!({
+            "name": t.name,
+            "privileged": origin_json(t.privileged),
+            "egress": origin_json(t.egress),
+            "returns_untrusted": origin_json(t.returns_untrusted),
+            "returns_secret": origin_json(t.returns_secret),
+            "params": t.params.iter().map(|p| json!({"name": p.name, "trusted": origin_json(p.trusted), "public": origin_json(p.public)})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// `lumvar plan --json`, with diagnostics folded in for the MCP server.
@@ -154,8 +180,8 @@ pub fn plan_json(src: &Source, entry: Option<&str>) -> Json {
 }
 
 /// Run on the deterministic simulator without echoing `print` to stdout.
-pub fn run_sim_json(src: &Source, entry: &str, args: &[String]) -> Json {
-    let (prog, ck) = match lumvar_types::frontend(&src.text) {
+pub fn run_sim_json(src: &Source, entry: &str, args: &[String], pol: &PolicyInfo) -> Json {
+    let (prog, ck) = match lumvar_types::frontend_with(&src.text, &pol.opts) {
         Ok((p, c, _)) => (p, c),
         Err(d) => return check_failure(src, &d),
     };

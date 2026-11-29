@@ -478,7 +478,7 @@ impl HttpBackend {
             body["reasoning_effort"] = json!(e);
         }
         if let Some((schema, _)) = structured_schema(&req.constraint) {
-            body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "veer_output", "schema": schema, "strict": true}});
+            body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "lumvar_output", "schema": schema, "strict": true}});
         }
         body
     }

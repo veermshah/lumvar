@@ -1,0 +1,36 @@
+# Security policy for the programs in this directory.
+#
+# Owned by the security team (see docs/policy.md for a CODEOWNERS entry).
+# The compiler merges it with the labels written in each program and keeps
+# the stricter of the two: code may tighten a label here, never loosen it.
+# `lumvar audit` prints this file's path and sha256 with every certificate.
+
+version = 1
+
+[defaults]
+unlisted_tools = "deny"     # a new tool needs an entry here before it compiles
+entry_params = "untrusted"  # --arg values and host input start untrusted
+
+# inbox_agent.lum
+[tools.read_email]
+returns = "untrusted"       # anyone can send an email
+secret = true               # and its contents are private
+
+[tools.archive]
+sink = "privileged"
+
+[tools.flag]
+sink = "privileged"
+
+[tools.send_email]
+sink = "both"               # chooses a recipient and sends data out
+
+# agent_edit_history.lum
+[tools.search]
+returns = "untrusted"
+sink = "egress"             # the query leaves the machine
+
+# rag.lum
+[tools.retrieve]
+returns = "untrusted"
+sink = "egress"

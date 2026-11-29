@@ -3,6 +3,7 @@
 //! Messages are newline-delimited JSON-RPC 2.0. Nothing else may be written to stdout.
 
 use crate::core::{audit_json, check_json, plan_json, run_sim_json, GUIDE};
+use crate::policy::{load_policy, PolicyArgs};
 use lumvar_syntax::codes::{lookup, CODES};
 use lumvar_syntax::Source;
 use serde_json::{json, Value};
@@ -108,9 +109,16 @@ pub fn call_tool(name: &str, args: &Value) -> Value {
                 Ok(s) => s,
                 Err(e) => return text_result(e, true),
             };
+            // The same lumvar.policy.toml files apply as on the command line: discovered from
+            // the file's directory (or the server's working directory for `source`) upward.
+            let pol_entry = if name == "lumvar_run" { Some(entry.unwrap_or("main")) } else { entry };
+            let pol = match load_policy(std::path::Path::new(&src.name), &PolicyArgs::default(), pol_entry) {
+                Ok(p) => p,
+                Err(e) => return text_result(e, true),
+            };
             match name {
-                "lumvar_check" => json_result(check_json(&src).0),
-                "lumvar_audit" => json_result(match audit_json(&src, entry) {
+                "lumvar_check" => json_result(check_json(&src, &pol).0),
+                "lumvar_audit" => json_result(match audit_json(&src, entry, &pol) {
                     Ok((v, _)) => v,
                     Err(v) => v,
                 }),
@@ -121,7 +129,7 @@ pub fn call_tool(name: &str, args: &Value) -> Value {
                         .and_then(|v| v.as_object())
                         .map(|m| m.iter().map(|(k, v)| format!("{k}={}", v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()))).collect())
                         .unwrap_or_default();
-                    json_result(run_sim_json(&src, entry.unwrap_or("main"), &run_args))
+                    json_result(run_sim_json(&src, entry.unwrap_or("main"), &run_args, &pol))
                 }
             }
         }

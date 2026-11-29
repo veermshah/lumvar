@@ -1,6 +1,7 @@
 mod core;
 mod init;
 mod mcp;
+mod policy;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use lumvar_runtime::{http_engine_with, sim_engine, Dialect, Engine, HttpOptions,
 use lumvar_syntax::codes::{lookup, CODES};
 use lumvar_syntax::diag::render_all;
 use lumvar_syntax::Source;
+use policy::{load_policy, policy_human, PolicyArgs};
 
 #[derive(Parser)]
 #[command(name = "lumvar", version, about = "Lumvar: a language where LLM contexts are typed, linear values and the compiler proves KV-cache memory, cost, and numeric accuracy.")]
@@ -38,6 +40,8 @@ enum Cmd {
         /// Emit machine-readable diagnostics and plans (for coding agents and CI).
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        policy: PolicyArgs,
     },
     /// Set up a project for coding agents: AGENTS.md, CLAUDE.md, LUMVAR.md (the language guide),
     /// a Claude Code skill, an MCP server entry in .mcp.json, and a starter main.lum.
@@ -138,6 +142,8 @@ enum Cmd {
         /// Print measured engine statistics next to the static plan.
         #[arg(long)]
         stats: bool,
+        #[command(flatten)]
+        policy: PolicyArgs,
     },
     /// Print the inferred signature of every function (including tensor error bounds).
     Types { file: PathBuf },
@@ -151,6 +157,8 @@ enum Cmd {
         /// Emit JSON (for CI gates and dashboards).
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        policy: PolicyArgs,
     },
     /// Explain a diagnostic code, e.g. `lumvar explain L0101`.
     Explain {
@@ -178,7 +186,11 @@ fn load(path: &Path) -> Result<Source, String> {
 }
 
 fn frontend(src: &Source) -> Result<(lumvar_syntax::ast::Program, lumvar_types::Checked), ExitCode> {
-    match lumvar_types::frontend(&src.text) {
+    frontend_with(src, &Default::default())
+}
+
+fn frontend_with(src: &Source, opts: &lumvar_types::policy::FlowOptions) -> Result<(lumvar_syntax::ast::Program, lumvar_types::Checked), ExitCode> {
+    match lumvar_types::frontend_with(&src.text, opts) {
         Ok((p, c, warns)) => {
             if !warns.is_empty() {
                 eprint!("{}", render_all(&warns, src));
@@ -196,9 +208,10 @@ fn frontend(src: &Source) -> Result<(lumvar_syntax::ast::Program, lumvar_types::
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.cmd {
-        Cmd::Check { file, json: true } => {
+        Cmd::Check { file, json: true, policy } => {
             let src = load(&file)?;
-            let (v, ok) = core::check_json(&src);
+            let pol = load_policy(&file, &policy, None)?;
+            let (v, ok) = core::check_json(&src, &pol);
             println!("{}", serde_json::to_string_pretty(&v).unwrap());
             Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
@@ -221,9 +234,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             mcp::serve()?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Check { file, json: false } => {
+        Cmd::Check { file, json: false, policy } => {
             let src = load(&file)?;
-            let (prog, ck) = match frontend(&src) {
+            let pol = load_policy(&file, &policy, None)?;
+            let (prog, ck) = match frontend_with(&src, &pol.opts) {
                 Ok(x) => x,
                 Err(c) => return Ok(c),
             };
@@ -238,6 +252,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             let plans: Vec<_> = plans.into_iter().filter(|p| !p.trace.is_empty()).collect();
             println!("ok: {} function(s) checked, {} planned", ck.fns.len(), plans.len());
+            for (p, h) in &pol.files {
+                println!("  policy: {p} (sha256 {})", &h[..12]);
+            }
+            if pol.files.is_empty() {
+                println!("  policy: none");
+            }
+            if pol.opts.strict() {
+                println!("  strict mode");
+            }
             for p in &plans {
                 let budget = p.budget_kv_bytes.map(|b| format!(" / budget {}", human_bytes(b as f64))).unwrap_or_default();
                 println!("  {:<16} peak KV ≤ {}{budget} · prefill ≤ {} tok · decode ≤ {} tok", p.entry, human_bytes(p.peak_kv_bytes), p.prefill_tokens, p.decode_tokens);
@@ -286,7 +309,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Audit { file, entry, json } => audit(&file, entry.as_deref(), json),
+        Cmd::Audit { file, entry, json, policy } => audit(&file, entry.as_deref(), json, &policy),
         Cmd::Explain { code, markdown_dir } => {
             if let Some(dir) = markdown_dir {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -327,9 +350,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mock_tools, tool_env_args, tool_timeout, args, stats } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mock_tools, tool_env_args, tool_timeout, args, stats, policy } => {
             let src = load(&file)?;
-            let (prog, ck) = match frontend(&src) {
+            let pol = load_policy(&file, &policy, Some(&entry))?;
+            let (prog, ck) = match frontend_with(&src, &pol.opts) {
                 Ok(x) => x,
                 Err(c) => return Ok(c),
             };
@@ -451,11 +475,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
-fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, String> {
-    use lumvar_types::flow::{analyze, fmt_bits};
+fn audit(file: &Path, entry: Option<&str>, json: bool, policy: &PolicyArgs) -> Result<ExitCode, String> {
+    use lumvar_types::flow::{analyze_with, fmt_bits};
     let src = load(file)?;
+    let pol = load_policy(file, policy, entry)?;
     if json {
-        return match core::audit_json(&src, entry) {
+        return match core::audit_json(&src, entry, &pol) {
             Ok((v, n)) => {
                 println!("{}", serde_json::to_string_pretty(&v).unwrap());
                 Ok(if n > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
@@ -479,7 +504,7 @@ fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, Strin
         eprint!("{}", render_all(&diags, &src));
         return Ok(ExitCode::from(1));
     }
-    let (report, flow_diags) = analyze(&prog, &ck);
+    let (report, flow_diags) = analyze_with(&prog, &ck, &pol.opts);
     let fns: Vec<_> = report.fns.iter().filter(|f| match entry {
         Some(e) => f.name == e,
         None => f.root,
@@ -491,6 +516,7 @@ fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, Strin
     let errors = flow_diags.iter().filter(|d| d.is_error()).count();
     {
         println!("security audit: {}", src.name);
+        println!("{}", policy_human(&pol, &report.tools));
         for f in &fns {
             println!("\nfn {}", f.name);
             if f.sources.is_empty() {
@@ -523,7 +549,8 @@ fn audit(file: &Path, entry: Option<&str>, json: bool) -> Result<ExitCode, Strin
                     _ => println!("  declassify line {}", line(c.span)),
                 }
             }
-            let ok = f.sinks.iter().all(|s| s.ok);
+            // Any error (a denied tool, a weakened label) voids the certificate, even when every sink checks.
+            let ok = errors == 0 && f.sinks.iter().all(|s| s.ok);
             let budget = f.budget_bits.map(|b| format!(" (budget {b})")).unwrap_or_default();
             if ok {
                 if f.endorsed_bits > 0.0 {
