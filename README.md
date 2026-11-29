@@ -36,7 +36,7 @@ fn review(doc: str<=4096) -> str<=384 {
 }
 ```
 
-Here is what the compiler does with an agent that drafts an email reply and sends it. This is `examples/inbox_agent.lum` with the quarantine removed (same model, prefix and tool declarations, so the line numbers below count those too):
+Here is what the compiler does with an agent that drafts an email reply and sends it. It is `examples/inbox_agent.lum` cut down and with the quarantine removed. The full file also declares the example's model, prefix, `read_email` and `send_email`, so the line numbers below count those lines:
 
 ```lumvar
 fn main() {
