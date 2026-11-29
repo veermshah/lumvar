@@ -23,6 +23,10 @@ codes! {
 "The parser expected a different token here. The message says what was expected.",
 "fn main( {";
 
+"L0003", "loops must be bounded",
+"Lumvar has no `while` or `loop`: every loop needs a trip count the compiler can see, because that is what lets the planner bound KV memory, prefill cost and endorsed bits. Write the loop as `for i in 0..MAX { ... }` with a constant `MAX` that is a safe upper bound, and leave early with `return` (or by branching on a flag) once the work is done. If the bound is genuinely unknown, the program is not one Lumvar can certify; pick a limit and handle running out of it explicitly.",
+"fn main() {\n  let done = false\n  while !done { done = true }\n}";
+
 "L0100", "unknown name",
 "A variable, function, model, prefix, tool, schema or constant was used but never declared in scope.",
 "fn main() { print(nope) }";

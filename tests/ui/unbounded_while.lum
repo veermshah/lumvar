@@ -1,0 +1,9 @@
+// expect: L0003
+// An agent loop with no bound: the planner could not bound its KV memory or cost.
+model m = "x" { layers: 1, kv_heads: 1, head_dim: 8 }
+fn main() {
+  let done = false
+  while !done {
+    done = true
+  }
+}

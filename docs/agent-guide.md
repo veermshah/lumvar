@@ -228,6 +228,7 @@ fn main() {
 
 | symptom | fix |
 |---|---|
+| L0003 unbounded loop (`while`, `loop`) | every loop needs a static bound for the planner: `for i in 0..MAX { ... }` with a constant `MAX`; leave early with `return` or a flag |
 | L0101 use of moved context | you used `c` after `c ++ ...`; write `let c = c ++ ...` |
 | L0102 context never consumed | add `drop c` at the end, or return it |
 | L0103 branches disagree | do the same thing to the context in both branches |
