@@ -2,21 +2,21 @@
 """Generate the docs pages that are derived from the toolchain:
 
 * cookbook/*.md  — each example's source, its static plan, and a simulated run
-* errors/*.md    — one page per diagnostic (via `veer explain --markdown-dir`)
+* errors/*.md    — one page per diagnostic (via `lumvar explain --markdown-dir`)
 
-Usage: python3 scripts/gen_site.py [path/to/veer]
+Usage: python3 scripts/gen_site.py [path/to/lumvar]
 """
 import pathlib, subprocess, sys
 
 root = pathlib.Path(__file__).resolve().parent.parent
-veer = sys.argv[1] if len(sys.argv) > 1 else str(root / "target" / "debug" / "veer")
+lumvar = sys.argv[1] if len(sys.argv) > 1 else str(root / "target" / "debug" / "lumvar")
 import os
-site = pathlib.Path(os.environ.get("VEER_SITE", root.parent / "veer-site"))
+site = pathlib.Path(os.environ.get("LUMVAR_SITE", root.parent / "lumvar-site"))
 docs = site / "src" / "content" / "docs"
 
 
 def sh(*args):
-    r = subprocess.run([veer, *args], capture_output=True, text=True, cwd=root)
+    r = subprocess.run([lumvar, *args], capture_output=True, text=True, cwd=root)
     return (r.stdout + r.stderr).rstrip()
 
 
@@ -35,7 +35,7 @@ EXAMPLES = [
      "by a short note, in the style of Leyline's KV directives, so the context grows by about 100 tokens per step instead of 2,000.",
      ["Planned with the splice: **peak 346 MiB, longest context 2,579 tokens, prefill ≤ 6,674**.",
       "The same program without the splice plans at **peak 854 MiB, longest context 6,769 tokens, prefill ≤ 6,401**. The splice trades about 270 tokens of re-prefill for 2.5× less memory, and both numbers are known before running.",
-      "The label `obs` is added and spliced away within each iteration, which is what the loop rule (`V0104`) requires.",
+      "The label `obs` is added and spliced away within each iteration, which is what the loop rule (`L0104`) requires.",
       "Bind the tool to a real command with `--tool search='./search.sh'`."]),
     ("tree_of_thought", "Tree-of-thought search", 3,
      "Breadth-limited tree search over a shared problem statement: each level forks `WIDTH` branches from the root, generates a thought, "
@@ -52,54 +52,54 @@ EXAMPLES = [
     ("quant_mlp", "Precision types: choosing a 4-bit format", 5,
      "The same tiny MLP with weights in NVFP4, INT8, MXFP4, and overflow-aware MXFP4. The types carry proven worst-case error bounds, "
      "and `@accuracy` contracts turn them into compile-time checks.",
-     ["`veer types` prints each function's inferred bound. NVFP4 is about 0.20 relative, MXFP4 about 0.28, INT8 about 0.009.",
-      "Adding `@accuracy(rel <= 0.25)` to `mlp_mxfp4` is a compile error (`V0301`): power-of-two block scales cost accuracy that E4M3 scales don't.",
+     ["`lumvar types` prints each function's inferred bound. NVFP4 is about 0.20 relative, MXFP4 about 0.28, INT8 about 0.009.",
+      "Adding `@accuracy(rel <= 0.25)` to `mlp_mxfp4` is a compile error (`L0301`): power-of-two block scales cost accuracy that E4M3 scales don't.",
       "`report` shows measured error next to the bound. The bound is a guarantee over all inputs in range, so it's larger than typical error."]),
     ("inbox_agent", "A prompt-injection-safe email agent", 6,
      "An email triage agent where emails are untrusted and secret. Each email is read inside a `speculate` that always rolls back, "
-     "so the agent's context never holds email text; only an endorsed three-way choice escapes. `veer audit` certifies that no email "
+     "so the agent's context never holds email text; only an endorsed three-way choice escapes. `lumvar audit` certifies that no email "
      "can choose a privileged action except through those choices, and that no email content can reach the outgoing mail.",
      ["`tool read_email(...) -> str<=1024 @secret` is untrusted (the default for tools) and secret.",
       "`speculate base { ... rollback v }` restores the exact KV state: `base` is still trusted afterwards, `v` is not.",
       "`endorse(verdict)` is accepted because `verdict` is one of three known strings: log2(3) ≈ 1.58 bits per email, 6.34 in total, under `@budget(endorse = 8bits)`.",
-      "Making the status mail mention what the emails said would be rejected: `send_email` is `@egress`, so secret data cannot reach it (V0402)."]),
-    ("hello", "Hello, Veer", 7,
+      "Making the status mail mention what the emails said would be rejected: `send_email` is `@egress`, so secret data cannot reach it (L0402)."]),
+    ("hello", "Hello, Lumvar", 7,
      "The smallest complete program, also used in the [Quickstart](/start/quickstart/).", []),
 ]
 
 cook = docs / "cookbook"
 cook.mkdir(parents=True, exist_ok=True)
 for slug, title, order, intro, notes in EXAMPLES:
-    src = (root / "examples" / f"{slug}.veer").read_text().rstrip()
-    extra = sh("types", f"examples/{slug}.veer") if slug == "quant_mlp" else sh("plan", f"examples/{slug}.veer", "--entry", "main")
-    run = sh("run", f"examples/{slug}.veer", "--stats")
+    src = (root / "examples" / f"{slug}.lum").read_text().rstrip()
+    extra = sh("types", f"examples/{slug}.lum") if slug == "quant_mlp" else sh("plan", f"examples/{slug}.lum", "--entry", "main")
+    run = sh("run", f"examples/{slug}.lum", "--stats")
     notes_md = "\n".join(f"- {n}" for n in notes)
     page = f"""---
 title: "{title}"
-description: "Veer cookbook: {title.lower()}."
+description: "Lumvar cookbook: {title.lower()}."
 sidebar:
   order: {order}
 ---
 
 {intro}
 
-File: `examples/{slug}.veer` (included in every [release download](/download/))
+File: `examples/{slug}.lum` (included in every [release download](/download/))
 
-```veer
+```lumvar
 {src}
 ```
 
 ## {"Inferred types" if slug == "quant_mlp" else "Static plan"}
 
 ```text
-$ veer {"types" if slug == "quant_mlp" else "plan"} examples/{slug}.veer{"" if slug == "quant_mlp" else " --entry main"}
+$ lumvar {"types" if slug == "quant_mlp" else "plan"} examples/{slug}.lum{"" if slug == "quant_mlp" else " --entry main"}
 {extra}
 ```
 
 ## Simulated run
 
 ```text
-$ veer run examples/{slug}.veer --stats
+$ lumvar run examples/{slug}.lum --stats
 {run}
 ```
 
@@ -120,9 +120,9 @@ for line in sh("explain").splitlines():
     code, title = line.split("  ", 1)
     rows.append(f"| [{code}](/errors/{code.lower()}/) | {title.strip()} |")
 (err / "index.md").write_text(
-    "---\ntitle: Error index\ndescription: Every diagnostic Veer can emit.\nsidebar:\n  order: 0\n---\n\n"
-    "Every error and warning has a code. Run `veer explain CODE` in a terminal, or open its page here. Codes `V00xx` are syntax, "
-    "`V01xx` types and linearity, `V02xx` planner budgets, `V03xx` the precision layer, and `W` codes are warnings.\n\n"
+    "---\ntitle: Error index\ndescription: Every diagnostic Lumvar can emit.\nsidebar:\n  order: 0\n---\n\n"
+    "Every error and warning has a code. Run `lumvar explain CODE` in a terminal, or open its page here. Codes `L00xx` are syntax, "
+    "`L01xx` types and linearity, `L02xx` planner budgets, `L03xx` the precision layer, `L04xx` information flow, and `W` codes are warnings.\n\n"
     "| Code | Meaning |\n|---|---|\n" + "\n".join(rows) + "\n"
 )
 print(f"generated {len(EXAMPLES)} cookbook pages and the error index")

@@ -24,11 +24,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: veermshah/veer-site
-          path: veer-site
+          path: lumvar-site
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p veer-cli
+      - run: cargo build -p lumvar-cli
       - name: Every program in the docs compiles
         run: python3 scripts/check_docs.py
         env:
-          VEER_SITE: veer-site
+          LUMVAR_SITE: lumvar-site

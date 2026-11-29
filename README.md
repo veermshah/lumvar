@@ -1,10 +1,18 @@
-# Veer
+# Lumvar
 
-**A language where LLM contexts are typed, linear values, and the compiler proves KV-cache memory, prefill cost, and numeric accuracy before anything runs.**
+**A programming language for LLM agents. The compiler proves, before anything runs, that untrusted text cannot choose privileged actions or leak secrets (prompt-injection safety), and how much KV-cache memory, prefill and decode a program can use.**
 
-📖 Docs and downloads: **https://veer-lang.vercel.app** (site source: [veermshah/veer-site](https://github.com/veermshah/veer-site))
+Lumvar is meant to be written by coding agents. Start a project for yours in one command:
 
-```veer
+```sh
+npx lumvar init        # or: uvx lumvar init
+```
+
+That adds `AGENTS.md`, `CLAUDE.md`, `LUMVAR.md` (the [whole language in one file](docs/agent-guide.md)), a Claude Code skill, an MCP server entry in `.mcp.json`, and a starter `main.lum`. Then ask your agent to build something in Lumvar; it checks its own work with `lumvar check --json` and `lumvar audit`, or through the MCP tools.
+
+📖 Docs and downloads: **https://lumvar.veermickey.com** (site source: [veermshah/veer-site](https://github.com/veermshah/veer-site))
+
+```lumvar
 model llama = "meta-llama/Llama-3.1-8B-Instruct" { layers: 32, kv_heads: 8, head_dim: 128, kv: fp8_e4m3 }
 prefix SYS: llama = "You are a careful senior code reviewer."
 
@@ -26,47 +34,84 @@ fn review(doc: str<=4096) -> str<=384 {
 
 ## Why
 
-LLM programs (agents, RAG, tree search) are bottlenecked by KV-cache memory and prefill, but serving engines only *guess* at reuse (LRU over radix trees), editing an agent's history silently re-prefills thousands of tokens, and quantization accuracy is checked by running evals. Veer makes the structure explicit:
+LLM programs (agents, RAG, tree search) are bottlenecked by KV-cache memory and prefill, but serving engines only *guess* at reuse (LRU over radix trees), editing an agent's history silently re-prefills thousands of tokens, and quantization accuracy is checked by running evals. Lumvar makes the structure explicit:
 
 - **Linear contexts.** `Ctx<M>` values are consumed by every operation (`++`, `gen`, `fork`, `splice`, `speculate`, `drop`). Leaks, use-after-free, and ambiguous edits are compile errors.
 - **Static KV planner.** An abstract interpreter proves sound upper bounds on peak KV bytes, prefill and decode tokens, context length, and splice re-prefill cost, and emits the context DAG plus reuse hints. `@budget(kv = …, prefill = …)` is a compile-time contract.
-- **Prompt-injection safety by construction.** Every value is labelled trusted/untrusted and public/secret. Tool output is untrusted; `@privileged` tools only accept trusted data and `@egress` tools never receive secrets. Labels follow the KV cache (a `splice` cannot launder what later tokens attended to; `speculate { ... rollback }` is a static quarantine), and `endorse` admits a constrained `choice` under a bit budget. `veer audit` prints the certificate. See [docs/information-flow.md](docs/information-flow.md).
+- **Prompt-injection safety by construction.** Every value is labelled trusted/untrusted and public/secret. Tool output is untrusted; `@privileged` tools only accept trusted data and `@egress` tools never receive secrets. Labels follow the KV cache (a `splice` cannot launder what later tokens attended to; `speculate { ... rollback }` is a static quarantine), and `endorse` admits a constrained `choice` under a bit budget. `lumvar audit` prints the certificate. See [docs/information-flow.md](docs/information-flow.md).
 - **Precision types.** `Tensor<[64, 32], nvfp4, abs<=…, err<=…>` carries a proven error bound through quantization, matmul, and activations. `@accuracy(rel <= 0.25)` is a compile-time contract across FP8, INT8, MXFP4, and NVFP4.
 
-See the [research survey](https://veer-lang.vercel.app/research/) for the papers behind each feature (SGLang, KVFlow, Leyline, AAFLOW+, transactional KV for speculative decoding, MXFP4/NVFP4 error analyses).
+See the [research survey](https://lumvar.veermickey.com/research/) for the papers behind each feature (SGLang, KVFlow, Leyline, AAFLOW+, transactional KV for speculative decoding, MXFP4/NVFP4 error analyses).
+
+## Agent tooling
+
+| command | for |
+|---|---|
+| `lumvar init [DIR]` | set a project up for coding agents (see above). Re-running it refreshes `LUMVAR.md` and merges, never clobbers, `AGENTS.md`, `CLAUDE.md` and `.mcp.json` |
+| `lumvar check FILE --json` | diagnostics with code, position, notes and explanation, plus plans, as JSON |
+| `lumvar guide` | print the compact language guide (`docs/agent-guide.md`, every program in it is tested) |
+| `lumvar mcp` | MCP server on stdio with tools `lumvar_check`, `lumvar_audit`, `lumvar_plan`, `lumvar_run` (sim engine), `lumvar_explain`, `lumvar_guide`. Claude Code: `claude mcp add lumvar -- npx -y lumvar mcp` |
+
+## Install
+
+```sh
+npm i -g lumvar                 # prebuilt binary via npm
+pip install lumvar              # or: uv tool install lumvar
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/veermshah/veer-site/releases/latest/download/lumvar-cli-installer.sh | sh
+```
 
 ## Layout
 
 | crate | role |
 |---|---|
-| `veer-syntax` | lexer, parser, AST, diagnostics, error-code registry |
-| `veer-numerics` | number formats, bit-exact quantization simulators, sound error-bound algebra |
-| `veer-types` | type checker: linearity, token bounds, spans (must/may), speculation, tensor bounds, information flow |
-| `veer-plan` | static planner (abstract interpretation over paged KV segments) |
-| `veer-runtime` | paged context store, `sim` and OpenAI-compatible `http` engines, interpreter |
-| `veer-cli` | the `veer` binary: `check`, `plan`, `run`, `types`, `audit`, `explain` |
+| `lumvar-syntax` | lexer, parser, AST, diagnostics, error-code registry |
+| `lumvar-numerics` | number formats, bit-exact quantization simulators, sound error-bound algebra |
+| `lumvar-types` | type checker: linearity, token bounds, spans (must/may), speculation, tensor bounds, information flow |
+| `lumvar-plan` | static planner (abstract interpretation over paged KV segments) |
+| `lumvar-runtime` | paged context store, `sim` and OpenAI-compatible `http` engines, interpreter |
+| `lumvar-cli` | the `lumvar` binary: `check`, `plan`, `run`, `types`, `audit`, `explain`, `init`, `guide`, `mcp` |
 
 ## Develop
 
 ```sh
 cargo test --workspace                 # unit, soundness and noninterference property tests, CLI, HTTP mock
-cargo run -p veer-cli -- run examples/review.veer --stats
-cargo run -p veer-cli -- audit examples/inbox_agent.veer
-python3 scripts/gen_site.py            # regenerate cookbook + error pages in ../veer-site
+cargo run -p lumvar-cli -- run examples/review.lum --stats
+cargo run -p lumvar-cli -- audit examples/inbox_agent.lum
+python3 scripts/gen_site.py            # regenerate cookbook + error pages in ../lumvar-site
 python3 scripts/check_docs.py          # compile every program in the docs
 ```
 
 ## Releasing
 
-Push a version tag; the release workflow builds macOS (arm64, x64), Windows (x64, MSI), and Linux (x64, arm64) binaries and publishes them, with shell and PowerShell installers, to the public [veer-site releases](https://github.com/veermshah/veer-site/releases):
+Push a version tag; the release workflow builds macOS (arm64, x64), Windows (x64, MSI), and Linux (x64, arm64) binaries and publishes them, with shell and PowerShell installers, to the public [lumvar-site releases](https://github.com/veermshah/veer-site/releases):
 
 ```sh
 # bump `version` in Cargo.toml, then
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-Requires the `GH_RELEASES_TOKEN` repository secret (a token with `repo` access to `veermshah/veer-site`).
+Requires the `GH_RELEASES_TOKEN` repository secret (a token with `repo` access to `veermshah/veer-site`). Or run the *Scheduled release* workflow by hand with a `bump` of patch, minor or major: it bumps `Cargo.toml`, tags and pushes for you.
+
+## Publishing to npm and PyPI
+
+When a release succeeds, `.github/workflows/publish.yml` downloads its archives, repackages them with `scripts/package.py` (an npm package `lumvar` with one optional dependency per platform, `lumvar-darwin-arm64` and friends, and one PyPI wheel per platform), smoke-tests them, and publishes. It needs credentials once:
+
+- **npm:** a repository secret `NPM_TOKEN` (an npm granular access token with read and write access to packages). After the first publish you can switch to npm trusted publishing for each package (repository `veermshah/veer`, workflow `publish.yml`, environment `npm`) and delete the token.
+- **PyPI:** add a pending trusted publisher at pypi.org for project `lumvar` (owner `veermshah`, repository `veer`, workflow `publish.yml`, environment `pypi`). No token needed. A `PYPI_API_TOKEN` secret works too.
+
+To publish an existing release again, run *Publish packages* by hand with its version.
 
 ## License
 
-MIT OR Apache-2.0
+Lumvar is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE), with the [Lumvar Program and Output Exception](LICENSE-EXCEPTION.md).
+
+- **Your programs are yours.** Code you write in Lumvar, and everything Lumvar outputs (diagnostics, plans, audit certificates, files from `lumvar init`), can be used and sold under any license you choose.
+- **Lumvar itself stays open.** If you modify Lumvar or build a product on top of it, including a hosted service, you must publish that work's source under the AGPL too.
+
+### Commercial licensing
+
+Commercial licenses for using or embedding Lumvar without the AGPL's obligations are available from Veer Shah. Contact: https://github.com/veermshah.
+
+Contributions are accepted under the contributor license agreement in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+The license texts are templates and not legal advice.

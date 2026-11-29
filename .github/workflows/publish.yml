@@ -1,0 +1,123 @@
+# Publishes a release's binaries to npm (`lumvar` + one package per platform)
+# and PyPI (`lumvar` wheels). Runs after the Release workflow succeeds for a tag,
+# or by hand for any version that already has a release on veermshah/veer-site.
+#
+# Credentials (add at least one way per registry; see README "Publishing"):
+#   npm:  repository secret NPM_TOKEN (granular token, read and write), or npm trusted
+#         publishing for this repository with workflow `publish.yml` and environment `npm`.
+#   PyPI: PyPI trusted publishing ("pending publisher") for this repository with workflow
+#         `publish.yml` and environment `pypi`, or repository secret PYPI_API_TOKEN.
+name: Publish packages
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, e.g. 0.3.0 (its release must exist)"
+        required: true
+      npm:
+        description: "Publish to npm"
+        type: boolean
+        default: true
+      pypi:
+        description: "Publish to PyPI"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          v="${INPUT_VERSION:-$TAG}"
+          v="${v#v}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Download release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          mkdir assets
+          gh release download "v$VERSION" --repo veermshah/veer-site --dir assets --pattern 'lumvar-cli-*.tar.xz' --pattern 'lumvar-cli-*.zip'
+          ls -la assets
+      - name: Build npm packages and wheels
+        run: python3 scripts/package.py --version "${{ steps.v.outputs.version }}" --assets assets --out dist
+      - name: Smoke test the linux wheel and npm package
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/pypi/*manylinux*x86_64.whl
+          /tmp/venv/bin/lumvar --version | grep -F "${{ steps.v.outputs.version }}"
+          cd dist/npm && mkdir /tmp/npmtest && npm pack ./lumvar-linux-x64 ./lumvar --pack-destination /tmp/npmtest
+          cd /tmp/npmtest && npm init -y >/dev/null && npm install ./lumvar-linux-x64-*.tgz ./lumvar-[0-9]*.tgz
+          npx lumvar --version | grep -F "${{ steps.v.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/
+
+  npm:
+    needs: package
+    if: github.event_name != 'workflow_dispatch' || inputs.npm
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@latest
+      - name: Publish (platform packages first, then lumvar)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          cd dist/npm
+          for dir in lumvar-* lumvar; do
+            name=$(node -p "require('./$dir/package.json').name")
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "$name@$VERSION is already on npm; skipping"
+              continue
+            fi
+            # Unix permissions are lost in the artifact upload; restore the executable bit.
+            chmod +x "$dir"/bin/* || true
+            npm publish "./$dir" --access public
+          done
+
+  pypi:
+    needs: package
+    if: github.event_name != 'workflow_dispatch' || inputs.pypi
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi
+          skip-existing: true
+          password: ${{ secrets.PYPI_API_TOKEN }}

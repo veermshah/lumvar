@@ -46,7 +46,7 @@ jobs:
           # The first release ships the current version as-is.
           if ! git describe --tags --abbrev=0 --match 'v*' >/dev/null 2>&1; then new="$cur"; else new="$major.$minor.$patch"; fi
           sed -i "0,/^version = \".*\"/s//version = \"$new\"/" Cargo.toml
-          sed -i "s/\(veer-[a-z]* = { path = \"crates\/veer-[a-z]*\", version = \)\"[^\"]*\"/\1\"$new\"/" Cargo.toml
+          sed -i "s/\(lumvar-[a-z]* = { path = \"crates\/lumvar-[a-z]*\", version = \)\"[^\"]*\"/\1\"$new\"/" Cargo.toml
           cargo update --workspace
           git config user.name "Veer Shah"
           git config user.email "84329659+veermshah@users.noreply.github.com"
