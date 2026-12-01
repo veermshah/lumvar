@@ -629,7 +629,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lumvar-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "insta",
@@ -645,14 +645,14 @@ dependencies = [
 
 [[package]]
 name = "lumvar-numerics"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "lumvar-plan"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lumvar-syntax",
  "lumvar-types",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "lumvar-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "lumvar-numerics",
@@ -677,14 +677,14 @@ dependencies = [
 
 [[package]]
 name = "lumvar-syntax"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "lumvar-types"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lumvar-numerics",
  "lumvar-syntax",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "lumvar-wasm"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lumvar-plan",
  "lumvar-runtime",
