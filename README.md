@@ -4,6 +4,14 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/veermshah/veer-site?label=release)](https://github.com/veermshah/veer-site/releases)
 
+A programming language for LLM agents whose compiler proves prompt-injection safety and static KV-cache memory budgets before execution.
+
+![lumvar check rejecting untrusted dataflow into send_email, then passing after quarantine](docs/media/lumvar-check.gif)
+
+**16K lines of Rust in 7 crates, 150 tests plus noninterference property tests, v0.3.0 on npm and PyPI.**
+
+[Docs](https://lumvar.veermickey.com) | [Write-up](https://blog.veermickey.com)
+
 **A programming language for LLM agents. The compiler proves, before anything runs, that untrusted text cannot choose privileged actions or leak secrets (prompt-injection safety), and how much KV-cache memory, prefill and decode a program can use.**
 
 Lumvar is meant to be written by coding agents. Start a project for yours in one command:
