@@ -4,6 +4,10 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/veermshah/veer-site?label=release)](https://github.com/veermshah/veer-site/releases)
 
+[![Lumvar demo](media/demo.gif)](media/demo.mp4)
+
+[Watch the 22-second demo](media/demo.mp4)
+
 **A programming language for LLM agents. The compiler proves, before anything runs, that untrusted text cannot choose privileged actions or leak secrets (prompt-injection safety), and how much KV-cache memory, prefill and decode a program can use.**
 
 Lumvar is meant to be written by coding agents. Start a project for yours in one command:
