@@ -659,6 +659,166 @@ pub fn markdown(cert: &Certificate, diff: Option<&Diff>) -> String {
     out
 }
 
+fn html_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Self-contained, print-friendly HTML compliance audit report (no external CSS/JS).
+pub fn html(cert: &Certificate, diff: Option<&Diff>) -> String {
+    let pass = cert.verdict == "pass";
+    let badge_class = if pass { "badge pass" } else { "badge fail" };
+    let badge_text = if pass { "PASS" } else { "FAIL" };
+    let mut out = String::from(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Lumvar Security Audit Certificate</title>\n<style>\nbody{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;background:#f9fafb;margin:0;padding:32px;line-height:1.5}\n.wrap{max-width:1040px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:32px}\nh1{margin:0 0 6px;font-size:24px}\nh2{margin:28px 0 10px;font-size:17px;border-bottom:1px solid #e5e7eb;padding-bottom:6px}\n.meta{color:#4b5563;font-size:13px}\n.header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}\n.badge{display:inline-block;padding:6px 14px;border-radius:999px;font-weight:700;font-size:13px;letter-spacing:.04em}\n.pass{background:#dcfce7;color:#166534;border:1px solid #86efac}\n.fail{background:#fee2e2;color:#991b1b;border:1px solid #fca5a5}\n.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:20px 0}\n.kpi{background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;padding:12px 14px}\n.kpi .label{font-size:12px;color:#6b7280;text-transform:uppercase;letter-spacing:.04em}\n.kpi .val{font-size:22px;font-weight:700;margin-top:2px}\ntable{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}\nth,td{text-align:left;padding:8px 10px;border-bottom:1px solid #e5e7eb;vertical-align:top}\nth{background:#f3f4f6;color:#374151;font-weight:600}\ncode{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;background:#f3f4f6;padding:1px 5px;border-radius:4px}\n.ok{color:#166534;font-weight:600}.bad{color:#991b1b;font-weight:600}\n@media print{body{background:#fff;padding:0}.wrap{border:none;padding:0}}\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n",
+    );
+    out.push_str(&format!(
+        "<div class=\"header\"><div><h1>Lumvar Security Audit Certificate</h1><div class=\"meta\">Compiler: <code>{} {}</code> &middot; Format v{} &middot; Deterministic certificate (no timestamps)</div></div><span class=\"{badge_class}\">{badge_text}</span></div>\n",
+        html_esc(&cert.compiler.name),
+        html_esc(&cert.compiler.version),
+        cert.format
+    ));
+    out.push_str(&format!(
+        "<div class=\"kpis\"><div class=\"kpi\"><div class=\"label\">Audited Files</div><div class=\"val\">{}</div></div><div class=\"kpi\"><div class=\"label\">Sinks</div><div class=\"val\">{}</div></div><div class=\"kpi\"><div class=\"label\">Casts / Gates</div><div class=\"val\">{}</div></div><div class=\"kpi\"><div class=\"label\">Endorsed Bits</div><div class=\"val\">{}</div></div><div class=\"kpi\"><div class=\"label\">Violations</div><div class=\"val\">{}</div></div></div>\n",
+        cert.sources.len(),
+        cert.sinks.len(),
+        cert.casts.len(),
+        html_esc(&bits(cert.endorsed_bits())),
+        cert.violations.len()
+    ));
+
+    if let Some(d) = diff {
+        let status = if d.riskier { "Riskier than baseline" } else { "No new risk vs baseline" };
+        out.push_str(&format!("<h2>Baseline Diff (<code>{}</code>)</h2><p><strong>{}</strong></p>\n", html_esc(&d.baseline), html_esc(status)));
+        if d.riskier {
+            out.push_str("<table><thead><tr><th>Change</th><th>Location</th><th>Detail</th></tr></thead><tbody>\n");
+            for s in &d.new_sinks {
+                let what = if s.change == "new" { "New sink" } else { "Sink exposure grew" };
+                out.push_str(&format!(
+                    "<tr><td>{}</td><td><code>{}:{}</code> in <code>{}</code></td><td><code>{}</code> ({}) reachable from {}</td></tr>\n",
+                    what,
+                    html_esc(&s.sink.file),
+                    s.sink.line,
+                    html_esc(&s.sink.function),
+                    html_esc(&s.sink.tool),
+                    html_esc(&s.sink.kind),
+                    html_esc(reach_text(s.sink.reachable_from))
+                ));
+            }
+            for c in &d.new_casts {
+                out.push_str(&format!(
+                    "<tr><td>New <code>{}</code></td><td><code>{}:{}</code> in <code>{}</code></td><td>{} bit(s) &times; {} run(s)</td></tr>\n",
+                    html_esc(&c.kind),
+                    html_esc(&c.file),
+                    c.line,
+                    html_esc(&c.function),
+                    html_esc(&bits(c.bits)),
+                    c.times
+                ));
+            }
+            for b in &d.grown_endorsements {
+                out.push_str(&format!(
+                    "<tr><td>Endorsed bits grew</td><td><code>{}</code> in <code>{}</code></td><td>{} &rarr; {} bit(s)</td></tr>\n",
+                    html_esc(&b.function),
+                    html_esc(&b.file),
+                    html_esc(&bits(b.before)),
+                    html_esc(&bits(b.after))
+                ));
+            }
+            for v in &d.new_violations {
+                out.push_str(&format!(
+                    "<tr><td>New violation <code>{}</code></td><td><code>{}:{}</code></td><td>{}</td></tr>\n",
+                    html_esc(&v.code),
+                    html_esc(&v.file),
+                    v.line,
+                    html_esc(&v.message)
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        }
+    }
+
+    if !cert.violations.is_empty() {
+        out.push_str("<h2>Violations</h2><table><thead><tr><th>Code</th><th>Location</th><th>Message</th></tr></thead><tbody>\n");
+        for v in &cert.violations {
+            out.push_str(&format!(
+                "<tr><td><a href=\"{}\"><code>{}</code></a></td><td><code>{}:{}</code></td><td>{}</td></tr>\n",
+                html_esc(&docs_url(&v.code)),
+                html_esc(&v.code),
+                html_esc(&v.file),
+                v.line,
+                html_esc(&v.message)
+            ));
+        }
+        out.push_str("</tbody></table>\n");
+    }
+
+    out.push_str("<h2>Sinks &amp; Data Flow</h2>");
+    if cert.sinks.is_empty() {
+        out.push_str("<p class=\"meta\">No <code>@privileged</code> or <code>@egress</code> sinks called.</p>\n");
+    } else {
+        out.push_str("<table><thead><tr><th>Tool</th><th>Kind</th><th>Location</th><th>Function</th><th>Reachable From</th><th>Status</th></tr></thead><tbody>\n");
+        for s in &cert.sinks {
+            let (cls, txt) = if s.ok { ("ok", "OK") } else { ("bad", "VIOLATION") };
+            out.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td><code>{}:{}</code></td><td><code>{}</code></td><td>{}</td><td class=\"{cls}\">{txt}</td></tr>\n",
+                html_esc(&s.tool),
+                html_esc(&s.kind),
+                html_esc(&s.file),
+                s.line,
+                html_esc(&s.function),
+                html_esc(reach_text(s.reachable_from))
+            ));
+        }
+        out.push_str("</tbody></table>\n");
+    }
+
+    out.push_str("<h2>Endorsement &amp; Approval Gates</h2>");
+    if cert.casts.is_empty() {
+        out.push_str("<p class=\"meta\">No <code>endorse</code>, <code>endorse_in</code>, <code>approve</code>, or <code>declassify</code> sites.</p>\n");
+    } else {
+        out.push_str("<table><thead><tr><th>Kind</th><th>Location</th><th>Function</th><th>Options</th><th>Bits</th><th>Runs</th><th>Total Bits</th></tr></thead><tbody>\n");
+        for c in &cert.casts {
+            let opts = c.options.map(|o| o.to_string()).unwrap_or_else(|| "—".into());
+            out.push_str(&format!(
+                "<tr><td><code>{}</code></td><td><code>{}:{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                html_esc(&c.kind),
+                html_esc(&c.file),
+                c.line,
+                html_esc(&c.function),
+                html_esc(&opts),
+                html_esc(&bits(c.bits)),
+                c.times,
+                html_esc(&bits(c.total_bits))
+            ));
+        }
+        out.push_str("</tbody></table>\n");
+    }
+
+    out.push_str("<h2>Evidence Hashes (SHA-256)</h2><table><thead><tr><th>Type</th><th>Path</th><th>SHA-256</th></tr></thead><tbody>\n");
+    for s in &cert.sources {
+        out.push_str(&format!("<tr><td>Source</td><td><code>{}</code></td><td><code>{}</code></td></tr>\n", html_esc(&s.file), html_esc(&s.sha256)));
+    }
+    for p in &cert.policies {
+        out.push_str(&format!("<tr><td>Policy</td><td><code>{}</code></td><td><code>{}</code></td></tr>\n", html_esc(&p.file), html_esc(&p.sha256)));
+    }
+    if cert.policies.is_empty() {
+        out.push_str("<tr><td>Policy</td><td colspan=\"2\" class=\"meta\">None applied</td></tr>\n");
+    }
+    out.push_str("</tbody></table>\n</div>\n</body>\n</html>\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,5 +897,17 @@ mod tests {
         assert!(load_baseline(r#"{"certificate":{"format":1}}"#).is_ok());
         assert!(load_baseline(r#"{"certificate":{"format":99}}"#).is_ok(), "other formats warn, not fail");
         assert!(load_baseline(r#"{"nope":1}"#).is_err());
+    }
+
+    #[test]
+    fn html_report_escapes_untrusted_text() {
+        let mut c = Certificate::new();
+        c.sinks.push(sink(10, true, false));
+        c.sinks[0].tool = "<script>alert(1)</script>".into();
+        c.finish();
+        let out = html(&c, None);
+        assert!(out.starts_with("<!doctype html>"));
+        assert!(!out.contains("<script>alert(1)</script>"));
+        assert!(out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     }
 }

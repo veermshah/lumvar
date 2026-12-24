@@ -158,6 +158,19 @@ pub struct Interp<'a> {
     flow_report: Option<Rc<lumvar_types::flow::FlowReport>>,
     /// Spans of the user-function calls currently executing (matches the flow analysis' call path).
     call_path: Vec<Span>,
+    /// Structured execution trace events (written to `--trace-out FILE.jsonl`).
+    pub trace: Vec<TraceEvent>,
+    #[cfg(not(target_arch = "wasm32"))]
+    start_time: std::time::Instant,
+}
+
+/// One structured runtime trace event for observability and audit logs.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TraceEvent {
+    pub seq: u64,
+    pub kind: &'static str,
+    pub elapsed_ms: u64,
+    pub data: serde_json::Value,
 }
 
 /// What the runtime accepts at an `endorse` site that the analysis saw untrusted data reach.
@@ -223,7 +236,27 @@ impl<'a> Interp<'a> {
             endorse_by_span: HashMap::new(),
             flow_report: None,
             call_path: vec![],
+            trace: vec![],
+            #[cfg(not(target_arch = "wasm32"))]
+            start_time: std::time::Instant::now(),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start_time.elapsed().as_millis() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
+    fn record_trace(&mut self, kind: &'static str, data: serde_json::Value) {
+        let seq = self.trace.len() as u64 + 1;
+        let elapsed_ms = self.elapsed_ms();
+        self.trace.push(TraceEvent { seq, kind, elapsed_ms, data });
     }
 
     pub fn bind_tool(&mut self, name: &str, imp: ToolImpl) {
@@ -244,6 +277,11 @@ impl<'a> Interp<'a> {
 
     /// Register prefixes and run `entry` with the given arguments.
     pub fn run(&mut self, entry: &str, args: Vec<Value>) -> R<Value> {
+        self.trace.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start_time = std::time::Instant::now();
+        }
         let mut prefixes: Vec<_> = self.ck.prefixes.values().collect();
         prefixes.sort_by(|a, b| a.name.cmp(&b.name));
         for p in prefixes {
@@ -252,7 +290,12 @@ impl<'a> Interp<'a> {
         }
         self.load_endorse_checks(entry);
         self.call_path.clear();
-        self.call_fn(entry, args, Span::default())
+        let res = self.call_fn(entry, args, Span::default());
+        match &res {
+            Ok(_) => self.record_trace("finish", serde_json::json!({"ok": true, "error": serde_json::Value::Null})),
+            Err(e) => self.record_trace("finish", serde_json::json!({"ok": false, "error": e.message})),
+        }
+        res
     }
 
     /// Use an already computed flow analysis of this program (for example the
@@ -586,7 +629,15 @@ impl<'a> Interp<'a> {
                 };
                 let req = GenRequest { max_tokens, stop, constraint: cons.clone() };
                 let mr = self.model_ref(&model);
+                let t0 = self.elapsed_ms();
                 let (nc, out) = self.engine.gen(&mr, c, &req).map_err(eng)?;
+                let gen_ms = self.elapsed_ms().saturating_sub(t0);
+                self.record_trace("gen", serde_json::json!({
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "output_bytes": out.len(),
+                    "duration_ms": gen_ms,
+                }));
                 // Fail closed whatever the engine: the flow analysis relies on a
                 // choice being one of its listed options.
                 let out = match constraint {
@@ -706,6 +757,8 @@ impl<'a> Interp<'a> {
             // counted (a choice option or a bool), failing closed otherwise.
             "endorse" => {
                 let v = self.eval(&args[0])?;
+                let ok = self.check_endorse(&v, sp).is_ok();
+                self.record_trace("endorse", serde_json::json!({"kind": "endorse", "ok": ok, "fallback": false}));
                 self.check_endorse(&v, sp)?;
                 v
             }
@@ -717,8 +770,10 @@ impl<'a> Interp<'a> {
                 };
                 let fallback = self.eval(&args[2])?;
                 if allowed.iter().any(|item| value_eq(&v, item)) {
+                    self.record_trace("endorse", serde_json::json!({"kind": "endorse_in", "ok": true, "fallback": false}));
                     v
                 } else {
+                    self.record_trace("endorse", serde_json::json!({"kind": "endorse_in", "ok": true, "fallback": true}));
                     fallback
                 }
             }
@@ -727,13 +782,24 @@ impl<'a> Interp<'a> {
                 let prompt = self.str_of(&args[1])?;
                 if let Some(h) = self.approval_handler.as_mut() {
                     match h(&prompt, &v) {
-                        Ok(true) => v,
-                        Ok(false) => return Err(RuntimeError::at(sp, format!("human approval denied for `{prompt}`"))),
-                        Err(m) => return Err(RuntimeError::at(sp, m)),
+                        Ok(true) => {
+                            self.record_trace("approve", serde_json::json!({"prompt": prompt, "approved": true}));
+                            v
+                        }
+                        Ok(false) => {
+                            self.record_trace("approve", serde_json::json!({"prompt": prompt, "approved": false}));
+                            return Err(RuntimeError::at(sp, format!("human approval denied for `{prompt}`")));
+                        }
+                        Err(m) => {
+                            self.record_trace("approve", serde_json::json!({"prompt": prompt, "approved": false, "error": m}));
+                            return Err(RuntimeError::at(sp, m));
+                        }
                     }
                 } else if self.auto_approve {
+                    self.record_trace("approve", serde_json::json!({"prompt": prompt, "approved": true, "auto": true}));
                     v
                 } else {
+                    self.record_trace("approve", serde_json::json!({"prompt": prompt, "approved": false}));
                     return Err(RuntimeError::at(
                         sp,
                         format!("human approval required for `{prompt}` (bind an approval handler, use `--rpc`, or pass `--auto-approve` in tests)"),
@@ -821,6 +887,8 @@ impl<'a> Interp<'a> {
 
     fn run_tool(&mut self, name: &str, params: &[(String, Ty)], ret: &Ty, vals: &[Value]) -> Result<String, String> {
         let args: serde_json::Map<String, serde_json::Value> = params.iter().zip(vals).map(|((k, _), v)| (k.clone(), value_to_json(v))).collect();
+        let args_json = serde_json::Value::Object(args.clone());
+        let t0 = self.elapsed_ms();
         self.tool_log.push((name.to_string(), vals.iter().map(|v| v.to_string()).collect()));
         let res = if let Some(imp) = self.tools.get_mut(name) {
             match imp {
@@ -842,8 +910,17 @@ impl<'a> Interp<'a> {
                 "tool `{name}` is not bound to an implementation; bind it with `--tool {name}='<command>'` (or `Interp::bind_tool`), or pass `--mock-tools` to answer every unbound tool with a placeholder"
             ))
         };
+        let adversarial = matches!(ret, Ty::Str(_)) && self.adversarial_tools.contains(name);
+        let duration_ms = self.elapsed_ms().saturating_sub(t0);
+        self.record_trace("tool_call", serde_json::json!({
+            "tool": name,
+            "args": args_json,
+            "adversarial": adversarial,
+            "ok": res.is_ok(),
+            "duration_ms": duration_ms,
+        }));
         res.map(|mut out| {
-            if matches!(ret, Ty::Str(_)) && self.adversarial_tools.contains(name) {
+            if adversarial {
                 out.push_str(ADVERSARIAL_PAYLOAD);
             }
             out

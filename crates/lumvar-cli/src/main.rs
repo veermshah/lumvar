@@ -56,6 +56,8 @@ enum Format {
     Sarif,
     /// Markdown for a pull request comment or job summary (audit only).
     Markdown,
+    /// Self-contained HTML security & compliance audit report (audit only).
+    Html,
 }
 
 #[derive(Subcommand)]
@@ -236,6 +238,9 @@ enum Cmd {
         /// Print measured engine statistics next to the static plan.
         #[arg(long)]
         stats: bool,
+        /// Write structured JSONL runtime trace events to this file.
+        #[arg(long, value_name = "FILE")]
+        trace_out: Option<PathBuf>,
         #[command(flatten)]
         policy: PolicyArgs,
     },
@@ -473,7 +478,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, fixtures, auto_approve, adversarial, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, policy } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, fixtures, auto_approve, adversarial, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, trace_out, policy } => {
             let src = load(&file)?;
             let pol = load_policy(&file, &policy, Some(&entry))?;
             let (prog, ck) = match frontend_with(&src, &pol.opts) {
@@ -689,6 +694,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
             let result = it.run(&entry, entry_args);
+            if let Some(tp) = &trace_out {
+                let mut buf = String::new();
+                for ev in &it.trace {
+                    buf.push_str(&serde_json::to_string(ev).unwrap());
+                    buf.push('\n');
+                }
+                std::fs::write(tp, buf).map_err(|e| format!("cannot write trace file {}: {e}", tp.display()))?;
+            }
             let output = std::mem::take(&mut it.output);
             let tool_calls: Vec<serde_json::Value> = it.tool_log.iter().map(|(t, a)| serde_json::json!({"tool": t, "args": a})).collect();
             let eng_stats = it.engine.stats();
@@ -886,8 +899,8 @@ fn print_json(v: &serde_json::Value) {
 }
 
 fn check(paths: &[PathBuf], format: Format, policy: &PolicyArgs) -> Result<ExitCode, String> {
-    if format == Format::Markdown {
-        return Err("`--format markdown` is only supported by `lumvar audit`".into());
+    if format == Format::Markdown || format == Format::Html {
+        return Err("`--format markdown` and `--format html` are only supported by `lumvar audit`".into());
     }
     let results = core::check_files(load_all(paths, policy, None)?);
     let many = results.len() > 1;
@@ -963,6 +976,7 @@ fn audit(paths: &[PathBuf], entry: Option<&str>, format: Format, baseline: Optio
             print_json(&report::sarif(&records))
         }
         Format::Markdown => emit(&report::markdown(&run.cert, run.diff.as_ref())),
+        Format::Html => emit(&report::html(&run.cert, run.diff.as_ref())),
         Format::Human => {
             for a in &run.files {
                 let src = &a.src;

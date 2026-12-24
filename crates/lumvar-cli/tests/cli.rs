@@ -1623,3 +1623,78 @@ fn inline_import_reports_l0122() {
     let diags = res.expect_err("expected L0122 for unresolved inline import");
     assert!(diags.iter().any(|d| d.code == "L0122"), "{diags:?}");
 }
+
+#[test]
+fn audit_html_report_and_runtime_trace_jsonl() {
+    let d = scratch("html_and_trace");
+    std::fs::write(
+        d.join("lumvar.policy.toml"),
+        "version = 1\n[defaults]\nunlisted_tools = \"deny\"\n[tools.read_msg]\nreturns = \"untrusted\"\n[tools.send_msg]\nsink = \"privileged\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("agent.lum"),
+        r#"
+model claude = "claude-sonnet-5-5"
+tool read_msg() -> str<=64
+@privileged tool send_msg(text: str<=64) -> str<=16
+
+fn main() -> str<=16 {
+  let msg = read_msg()
+  let base = open claude
+  let (base, draft) = quarantine base {
+    let (c, out) = gen base ++ msg max 16
+    out
+  }
+  drop base
+  let approved = approve(draft, "Send drafted reply?")
+  return send_msg(approved)
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("fixtures.json"),
+        r#"{"tools":{"read_msg":["hi"],"send_msg":["sent"]},"gens":["hello world"]}"#,
+    )
+    .unwrap();
+
+    // HTML audit report
+    let (code, html, err) = lumvar_in(&d, &["audit", "agent.lum", "--format", "html"]);
+    assert_eq!(code, 0, "{html}\n{err}");
+    assert!(html.starts_with("<!doctype html>"), "{html}");
+    assert!(html.contains(">PASS<"), "{html}");
+    assert!(html.contains("send_msg"), "{html}");
+    assert!(html.contains("approve"), "{html}");
+    assert!(html.contains("Evidence Hashes (SHA-256)"), "{html}");
+    assert!(html.contains("lumvar.policy.toml"), "{html}");
+
+    // `lumvar check --format html` is rejected cleanly.
+    let (code, _, err) = lumvar_in(&d, &["check", "agent.lum", "--format", "html"]);
+    assert_eq!(code, 2, "{err}");
+
+    // JSONL runtime trace
+    let trace_path = d.join("trace.jsonl");
+    let (code, out, err) = lumvar_in(
+        &d,
+        &[
+            "run",
+            "agent.lum",
+            "--fixtures",
+            "fixtures.json",
+            "--adversarial",
+            "--auto-approve",
+            "--trace-out",
+            trace_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let raw = std::fs::read_to_string(&trace_path).unwrap();
+    let events: Vec<serde_json::Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"tool_call"), "{kinds:?}");
+    assert!(kinds.contains(&"gen"), "{kinds:?}");
+    assert!(kinds.contains(&"approve"), "{kinds:?}");
+    assert_eq!(kinds.last(), Some(&"finish"), "{kinds:?}");
+    assert!(events.iter().any(|e| e["kind"] == "tool_call" && e["data"]["adversarial"] == true), "{events:?}");
+}
