@@ -221,16 +221,29 @@ pub fn check(prog: &Program) -> (Checked, Vec<Diagnostic>) {
     (c.out, c.diags)
 }
 
+fn schema_deps_ready(t: &TypeExpr, all_schemas: &HashSet<String>, resolved: &HashSet<String>) -> bool {
+    match &t.kind {
+        TypeExprKind::Named(id) => !all_schemas.contains(&id.name) || resolved.contains(&id.name),
+        TypeExprKind::List(inner, _) => schema_deps_ready(inner, all_schemas, resolved),
+        TypeExprKind::Tuple(ts) => ts.iter().all(|x| schema_deps_ready(x, all_schemas, resolved)),
+        _ => true,
+    }
+}
+
 impl<'a> Checker<'a> {
     fn err(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
         self.diags.push(Diagnostic::error(code, span, msg));
     }
 
     fn run(&mut self) {
-        // Duplicate item names.
+        // Duplicate item names (and unresolved imports).
         let mut seen: HashMap<String, Span> = HashMap::new();
         for it in &self.prog.items {
-            let n = it.name();
+            if let Item::Import(d) = it {
+                self.err("L0122", d.span, format!("unresolved import `{}` (imports require loading from disk)", d.path));
+                continue;
+            }
+            let Some(n) = it.name() else { continue };
             if let Some(prev) = seen.insert(n.name.clone(), n.span) {
                 self.diags.push(Diagnostic::error("L0119", n.span, format!("`{}` is defined more than once", n.name)).label(prev, "first defined here"));
             }
@@ -244,16 +257,73 @@ impl<'a> Checker<'a> {
                 self.model_decl(m);
             }
         }
-        for it in &self.prog.items {
-            match it {
-                Item::Const(c) => match const_eval(&self.out.consts, &c.value) {
-                    Some(v) => {
-                        self.out.consts.insert(c.name.name.clone(), v);
+        // Constants (order-independent fixed-point so imported files appended after the root can supply consts).
+        let mut pending_consts: Vec<&ConstDecl> = self
+            .prog
+            .items
+            .iter()
+            .filter_map(|it| if let Item::Const(c) = it { Some(c) } else { None })
+            .collect();
+        while !pending_consts.is_empty() {
+            let mut next = Vec::new();
+            let mut progress = false;
+            for c in pending_consts {
+                if let Some(v) = const_eval(&self.out.consts, &c.value) {
+                    self.out.consts.insert(c.name.name.clone(), v);
+                    progress = true;
+                } else {
+                    next.push(c);
+                }
+            }
+            if !progress {
+                for c in next {
+                    self.err("L0118", c.value.span, "constant must be a numeric expression of literals and other constants");
+                }
+                break;
+            }
+            pending_consts = next;
+        }
+        // Schemas (order-independent fixed-point so root schemas can reference imported schemas).
+        let all_schema_names: HashSet<String> = self
+            .prog
+            .items
+            .iter()
+            .filter_map(|it| if let Item::Schema(s) = it { Some(s.name.name.clone()) } else { None })
+            .collect();
+        let mut resolved_schemas: HashSet<String> = HashSet::new();
+        let mut pending_schemas: Vec<&SchemaDecl> = self
+            .prog
+            .items
+            .iter()
+            .filter_map(|it| if let Item::Schema(s) = it { Some(s) } else { None })
+            .collect();
+        while !pending_schemas.is_empty() {
+            let mut next = Vec::new();
+            let mut progress = false;
+            for s in pending_schemas {
+                if s.fields.iter().all(|(_, t)| schema_deps_ready(t, &all_schema_names, &resolved_schemas)) {
+                    let mut fields = Vec::new();
+                    let mut names = HashSet::new();
+                    for (n, t) in &s.fields {
+                        if !names.insert(n.name.clone()) {
+                            self.err("L0119", n.span, format!("duplicate field `{}`", n.name));
+                        }
+                        let ty = self.resolve_ty(t);
+                        if ty.contains_ctx() || matches!(ty, Ty::Tensor { .. }) {
+                            self.err("L0118", t.span, "schema fields must be strings, numbers, bools, lists or schemas");
+                        }
+                        fields.push((n.name.clone(), ty));
                     }
-                    None => self.err("L0118", c.value.span, "constant must be a numeric expression of literals and other constants"),
-                },
-                Item::Schema(s) => {
-                    // Schemas may reference earlier schemas.
+                    self.out.schemas.insert(s.name.name.clone(), fields);
+                    resolved_schemas.insert(s.name.name.clone());
+                    progress = true;
+                } else {
+                    next.push(s);
+                }
+            }
+            if !progress {
+                // Remaining schemas have cyclic references (or unresolved self-refs); resolve to emit normal errors.
+                for s in next {
                     let mut fields = Vec::new();
                     let mut names = HashSet::new();
                     for (n, t) in &s.fields {
@@ -268,8 +338,9 @@ impl<'a> Checker<'a> {
                     }
                     self.out.schemas.insert(s.name.name.clone(), fields);
                 }
-                _ => {}
+                break;
             }
+            pending_schemas = next;
         }
         for it in &self.prog.items {
             match it {

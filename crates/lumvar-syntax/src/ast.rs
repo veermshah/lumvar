@@ -18,18 +18,26 @@ pub enum Item {
     Tool(ToolDecl),
     Schema(SchemaDecl),
     Const(ConstDecl),
+    Import(ImportDecl),
     Fn(FnDecl),
 }
 
+#[derive(Clone, Debug)]
+pub struct ImportDecl {
+    pub path: String,
+    pub span: Span,
+}
+
 impl Item {
-    pub fn name(&self) -> &Ident {
+    pub fn name(&self) -> Option<&Ident> {
         match self {
-            Item::Model(d) => &d.name,
-            Item::Prefix(d) => &d.name,
-            Item::Tool(d) => &d.name,
-            Item::Schema(d) => &d.name,
-            Item::Const(d) => &d.name,
-            Item::Fn(d) => &d.name,
+            Item::Model(d) => Some(&d.name),
+            Item::Prefix(d) => Some(&d.name),
+            Item::Tool(d) => Some(&d.name),
+            Item::Schema(d) => Some(&d.name),
+            Item::Const(d) => Some(&d.name),
+            Item::Import(_) => None,
+            Item::Fn(d) => Some(&d.name),
         }
     }
 }

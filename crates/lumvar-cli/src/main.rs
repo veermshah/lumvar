@@ -1,6 +1,7 @@
 mod codegen;
 mod core;
 mod init;
+mod loader;
 mod mcp;
 mod mcp_import;
 mod policy;
@@ -322,8 +323,7 @@ fn main() -> ExitCode {
 }
 
 fn load(path: &Path) -> Result<Source, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    Ok(Source::new(path.display().to_string(), text))
+    loader::load_source(path, path.display().to_string())
 }
 
 fn frontend_with(src: &Source, opts: &lumvar_types::policy::FlowOptions) -> Result<(lumvar_syntax::ast::Program, lumvar_types::Checked), ExitCode> {
@@ -874,9 +874,9 @@ fn load_all(paths: &[PathBuf], policy: &PolicyArgs, entry: Option<&str>) -> Resu
     collect_files(paths)?
         .iter()
         .map(|p| {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            let src = loader::load_source(p, display_name(p))?;
             let pol = load_policy(p, policy, entry)?;
-            Ok(core::Input { src: Source::new(display_name(p), text), pol })
+            Ok(core::Input { src, pol })
         })
         .collect()
 }

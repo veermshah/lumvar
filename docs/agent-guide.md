@@ -226,6 +226,7 @@ Tools can also declare structured return types (`schema`, `[T; <=N]`, `int`, `fl
 
 ## Connecting to Python, TypeScript, and MCP
 
+- **Multi-file modules:** Split shared models, schemas, and tools into separate `.lum` files and load them with `import "./models.lum"` / `import "./tools.lum"` (resolved relative to the importing file by the CLI loader, deduplicated on diamond imports, cycles rejected). Inline checks (playground/MCP inline `source`) cannot resolve disk imports (`L0122`).
 - **Generate typed host clients:** `lumvar generate lumvar/ --lang python --out lumvar_client` (or `--lang ts`) emits typed schemas, `Tools` protocols with security comments, and sync/async wrappers backed by `lumvar run --rpc` (NDJSON over stdio). Host Python/TS functions handle tool calls directly — no shell scripts.
 - **Connect MCP servers:** `lumvar import-mcp --stdio "npx server" --out-lum tools.lum --out-policy lumvar.policy.toml` (or `--url https://...`) generates declarations and a conservative starter policy from MCP annotations. Bind live MCP tools with `lumvar run agent.lum --mcp "npx server"` (or `--mcp prefix=https://...`).
 - **Machine-readable runs & args:** `lumvar run FILE --json` emits one JSON object; `--args-json '{...}'` passes structured entry inputs; `--rpc` delegates unbound tools to a host process over NDJSON stdio.

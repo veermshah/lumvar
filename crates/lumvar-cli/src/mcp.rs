@@ -131,8 +131,7 @@ fn load_source(args: &Value, remote: bool) -> Result<Source, String> {
         return Ok(Source::new(path.unwrap_or("input.lum"), s));
     }
     if let Some(p) = path {
-        let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?;
-        return Ok(Source::new(p, text));
+        return crate::loader::load_source(std::path::Path::new(p), p.to_string());
     }
     Err("pass either `path` (a .lum file) or `source` (program text)".into())
 }

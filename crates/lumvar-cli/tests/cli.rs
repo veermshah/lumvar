@@ -1551,3 +1551,75 @@ fn main() {{
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("[L0203]"), "{err}");
 }
+
+#[test]
+fn multi_file_imports_diamond_order_independence_and_line_numbers() {
+    let d = scratch("imports");
+    std::fs::write(
+        d.join("common.lum"),
+        "const BASE = 2\nschema Tag { name: str<=32 }\nmodel m = \"claude-sonnet-5-5\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("a.lum"),
+        "import \"./common.lum\"\ntool get_msg() -> str<=64\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("b.lum"),
+        "import \"./common.lum\"\n@privileged tool act(x: str<=16) -> str<=16\n",
+    )
+    .unwrap();
+    // Root schema references imported schema `Tag`, and root const `LIMIT` references imported `BASE`.
+    // Line numbers in `audit` for `act` must match `main.lum` (line 13).
+    let main_src = concat!(
+        "import \"./a.lum\"\n",                                          // line 1
+        "import \"./b.lum\"\n",                                          // line 2
+        "const LIMIT = BASE + 1\n",                                      // line 3
+        "schema Envelope { tag: Tag, note: str<=32 }\n",                 // line 4
+        "@budget(endorse = 2bits)\n",                                    // line 5
+        "fn main() -> str<=16 {\n",                                      // line 6
+        "  let base = open m\n",                                         // line 7
+        "  let (base, v) = quarantine base {\n",                         // line 8
+        "    let (c, d) = gen base ++ get_msg() max 8 as choice[\"yes\", \"no\"]\n", // line 9
+        "    d\n",                                                       // line 10
+        "  }\n",                                                         // line 11
+        "  drop base\n",                                                 // line 12
+        "  if endorse(v) == \"yes\" && LIMIT > 2 {\n",                   // line 13
+        "    return act(\"ok\")\n",                                      // line 14
+        "  }\n",                                                         // line 15
+        "  return \"skipped\"\n",                                        // line 16
+        "}\n",                                                           // line 17
+    );
+    std::fs::write(d.join("main.lum"), main_src).unwrap();
+
+    let (code, out, err) = lumvar_in(&d, &["check", "main.lum"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    let (code, out, err) = lumvar_in(&d, &["audit", "main.lum", "--format", "json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let sinks = v["certificate"]["sinks"].as_array().unwrap();
+    assert_eq!(sinks.len(), 1);
+    assert_eq!(sinks[0]["line"], 14, "root-file line number shifted: {sinks:?}");
+
+    let (code, out, err) = lumvar_in(&d, &["run", "main.lum", "--mock-tools"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+}
+
+#[test]
+fn import_cycle_fails_cleanly() {
+    let d = scratch("import_cycle");
+    std::fs::write(d.join("a.lum"), "import \"./b.lum\"\nfn f() {}\n").unwrap();
+    std::fs::write(d.join("b.lum"), "import \"./a.lum\"\nfn g() {}\n").unwrap();
+    let (code, _, err) = lumvar_in(&d, &["check", "a.lum"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("import cycle"), "{err}");
+}
+
+#[test]
+fn inline_import_reports_l0122() {
+    let res = lumvar_types::frontend("import \"./foo.lum\"\nfn main() {}\n");
+    let diags = res.expect_err("expected L0122 for unresolved inline import");
+    assert!(diags.iter().any(|d| d.code == "L0122"), "{diags:?}");
+}

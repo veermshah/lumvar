@@ -3,7 +3,6 @@
 
 use crate::policy::{load_policy, PolicyArgs};
 use lumvar_syntax::diag::render_all;
-use lumvar_syntax::Source;
 use lumvar_types::flow::{analyze_with, ToolLabels};
 use lumvar_types::{Checked, Ty};
 use std::collections::HashMap;
@@ -780,8 +779,7 @@ pub fn generate(files: &[PathBuf], lang: GenLang, out_dir: &Path, policy: &Polic
     }
     let mut compiled = Vec::new();
     for file in files {
-        let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-        let src = Source::new(file.display().to_string(), text);
+        let src = crate::loader::load_source(file, file.display().to_string())?;
         let pol = load_policy(file, policy, None)?;
         let (prog, ck) = match lumvar_types::frontend_with(&src.text, &pol.opts) {
             Ok((p, c, warns)) => {

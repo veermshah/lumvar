@@ -227,6 +227,17 @@ impl Parser {
                 let value = self.expr()?;
                 Ok(Item::Const(ConstDecl { name, value, span: start.to(self.prev_span()) }))
             }
+            Tok::Kw(Kw::Import) => {
+                self.bump();
+                let path = match self.peek().clone() {
+                    Tok::Str(s) => {
+                        self.bump();
+                        s
+                    }
+                    _ => return self.err("a string path literal"),
+                };
+                Ok(Item::Import(ImportDecl { path, span: start.to(self.prev_span()) }))
+            }
             Tok::Kw(Kw::Fn) => {
                 self.bump();
                 let name = self.ident()?;
@@ -235,7 +246,7 @@ impl Parser {
                 let body = self.block()?;
                 Ok(Item::Fn(FnDecl { name, attrs, params, ret, body, span: start.to(self.prev_span()) }))
             }
-            _ => self.err("an item (`model`, `prefix`, `tool`, `schema`, `const`, `fn`)"),
+            _ => self.err("an item (`model`, `prefix`, `tool`, `schema`, `const`, `import`, `fn`)"),
         }
     }
 

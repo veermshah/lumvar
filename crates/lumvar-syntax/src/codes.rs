@@ -131,6 +131,10 @@ codes! {
 "A context may contain each span label at most once, so that `splice` is unambiguous.",
 "model m = \"x\" { layers: 1, kv_heads: 1, head_dim: 8 }\nfn main() { let c = open m ++ #[a] \"x\" ++ #[a] \"y\"\n drop c }";
 
+"L0122", "unresolved import",
+"`import \"./file.lum\"` resolves relative files on disk via the CLI loader. Inline sources (such as the playground or MCP inline checks) cannot resolve filesystem imports.",
+"";
+
 "L0130", "speculation must end in commit or rollback",
 "Every path through a `speculate` block must end with `commit (ctx, value)` or `rollback value`. That is what makes speculation transactional.",
 "model m = \"x\" { layers: 1, kv_heads: 1, head_dim: 8 }\nfn main() {\n  let c = open m\n  let (c, v) = speculate c { let x = 1 }\n  drop c\n}";
