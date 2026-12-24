@@ -1238,3 +1238,113 @@ print("PY_OK")
     assert!(ts_mod.contains("export async function runMain"), "{ts_mod}");
     assert!(ts_out.join("_runtime.ts").exists() && ts_out.join("index.ts").exists());
 }
+
+#[test]
+fn mcp_client_and_import_mcp_work_end_to_end() {
+    let d = scratch("mcp_client_e2e");
+    let server = d.join("mock_mcp.py");
+    std::fs::write(
+        &server,
+        r#"
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1.0"}}
+    elif method == "tools/list":
+        res = {
+            "tools": [
+                {
+                    "name": "read-note",
+                    "description": "Read a note by id",
+                    "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}},
+                    "annotations": {"readOnlyHint": True, "openWorldHint": False}
+                },
+                {
+                    "name": "send-alert",
+                    "description": "Send an external alert",
+                    "inputSchema": {"type": "object", "properties": {"msg": {"type": "string", "maxLength": 64}}},
+                    "annotations": {"destructiveHint": True, "openWorldHint": True}
+                }
+            ]
+        }
+    elif method == "tools/call":
+        name = msg["params"]["name"]
+        args = msg["params"]["arguments"]
+        if name == "read-note":
+            res = {"content": [{"type": "text", "text": f"note-{args['id']}"}]}
+        elif name == "send-alert":
+            res = {"content": [{"type": "text", "text": f"alerted:{args['msg']}"}]}
+        else:
+            res = {"isError": True, "content": [{"type": "text", "text": "unknown tool"}]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let cmd = format!("python3 {}", server.display());
+    let tools_lum = d.join("tools.lum");
+    let pol_toml = d.join("lumvar.policy.toml");
+    let (code, out, err) = lumvar_in(
+        &d,
+        &[
+            "import-mcp",
+            "--stdio",
+            &cmd,
+            "--out-lum",
+            tools_lum.to_str().unwrap(),
+            "--out-policy",
+            pol_toml.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let decls = std::fs::read_to_string(&tools_lum).unwrap();
+    let policy = std::fs::read_to_string(&pol_toml).unwrap();
+    assert!(decls.contains("tool read_note(id: int)"), "{decls}");
+    assert!(decls.contains("@privileged @egress tool send_alert(msg: str<=64)"), "{decls}");
+    assert!(policy.contains("sink = \"none\"") && policy.contains("sink = \"both\""), "{policy}");
+
+    // Combine imported declarations with a safe quarantined agent and run over MCP stdio.
+    let agent = d.join("agent.lum");
+    std::fs::write(
+        &agent,
+        format!(
+            r#"{decls}
+model claude = "claude-sonnet-5-5"
+@budget(endorse = 2bits)
+fn main() -> str<=2048 {{
+  let base = open claude
+  let (base, verdict) = speculate base {{
+    let (c, v) = gen base ++ read_note(42) max 8 as choice["alert", "ok"]
+    rollback v
+  }}
+  drop base
+  if endorse(verdict) == "alert" {{
+    return send_alert("status checked")
+  }}
+  return "ok:" + read_note(1)
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let (code, out, err) = lumvar_in(&d, &["check", "agent.lum", "--require-policy"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = lumvar_in(&d, &["run", "agent.lum", "--mcp", &cmd, "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let v = json(&out);
+    assert_eq!(v["ok"], true, "{v}");
+    let res = v["result"].as_str().unwrap();
+    assert!(res == "alerted:status checked" || res == "ok:note-1", "{v}");
+}

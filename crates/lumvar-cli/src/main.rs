@@ -2,6 +2,7 @@ mod codegen;
 mod core;
 mod init;
 mod mcp;
+mod mcp_import;
 mod policy;
 mod report;
 
@@ -95,6 +96,27 @@ enum Cmd {
     /// Run a Model Context Protocol server on stdio (tools: lumvar_check, lumvar_audit, lumvar_plan,
     /// lumvar_run, lumvar_explain, lumvar_guide).
     Mcp,
+    /// Introspect an MCP server and generate Lumvar `tool` declarations and a starter `lumvar.policy.toml`.
+    ImportMcp {
+        /// Stdio command to launch the MCP server (e.g. "npx -y @modelcontextprotocol/server-github").
+        #[arg(long, conflicts_with = "url")]
+        stdio: Option<String>,
+        /// Streamable HTTP URL of the MCP server.
+        #[arg(long, conflicts_with = "stdio")]
+        url: Option<String>,
+        /// Optional prefix for generated tool names (e.g. "github" -> `github_create_issue`).
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Default byte bound for string parameters/returns without JSON Schema `maxLength`.
+        #[arg(long, default_value_t = 1024)]
+        default_str_bound: u64,
+        /// Write generated `.lum` declarations to this file.
+        #[arg(long, value_name = "FILE")]
+        out_lum: Option<PathBuf>,
+        /// Write generated `lumvar.policy.toml` to this file.
+        #[arg(long, value_name = "FILE")]
+        out_policy: Option<PathBuf>,
+    },
     /// Generate typed Python or TypeScript client wrappers for Lumvar programs (backed by `lumvar run --rpc`).
     Generate {
         #[arg(required = true, value_name = "PATH")]
@@ -171,6 +193,9 @@ enum Cmd {
         /// arrive as a JSON object on stdin; stdout is the result.
         #[arg(long = "tool", value_name = "NAME=CMD")]
         tools: Vec<String>,
+        /// Connect to an MCP server and bind its tools: --mcp 'npx server' or --mcp github=https://...
+        #[arg(long = "mcp", value_name = "[PREFIX=]CMD_OR_URL")]
+        mcps: Vec<String>,
         /// Answer calls to unbound tools with placeholder text instead of failing
         /// (for simulated runs; never acts on real data).
         #[arg(long)]
@@ -327,6 +352,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             mcp::serve()?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::ImportMcp { stdio, url, prefix, default_str_bound, out_lum, out_policy } => {
+            mcp_import::run_import(stdio.as_deref(), url.as_deref(), prefix.as_deref(), default_str_bound, out_lum.as_ref(), out_policy.as_ref())?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Generate { paths, lang, out, policy } => {
             let files = collect_files(&paths)?;
             match codegen::generate(&files, lang, &out, &policy)? {
@@ -428,7 +457,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mock_tools, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, policy } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, policy } => {
             let src = load(&file)?;
             let pol = load_policy(&file, &policy, Some(&entry))?;
             let (prog, ck) = match frontend_with(&src, &pol.opts) {
@@ -506,6 +535,35 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             for t in tools {
                 let (n, c) = t.split_once('=').ok_or("--tool expects NAME=CMD")?;
                 it.bind_tool(n, ToolImpl::Command(c.to_string()));
+            }
+            if !mcps.is_empty() {
+                let mcp_timeout = std::time::Duration::from_secs(if tool_timeout > 0 { tool_timeout } else { 300 });
+                let bearer = std::env::var("MCP_TOKEN").ok().or_else(|| std::env::var("LUMVAR_API_KEY").ok()).filter(|s| !s.is_empty());
+                for spec in mcps {
+                    let (prefix, target) = parse_mcp_spec(&spec);
+                    let mut client = if target.starts_with("http://") || target.starts_with("https://") {
+                        lumvar_runtime::McpClient::connect_http(target, bearer.clone(), mcp_timeout)?
+                    } else {
+                        lumvar_runtime::McpClient::connect_stdio(target, mcp_timeout)?
+                    };
+                    let listed = client.list_tools()?;
+                    let shared = std::rc::Rc::new(std::cell::RefCell::new(client));
+                    for info in listed {
+                        let san = lumvar_runtime::sanitize_tool_name(&info.name);
+                        let lum_name = match prefix {
+                            Some(p) => format!("{p}_{san}"),
+                            None => san.clone(),
+                        };
+                        if ck.tools.contains_key(&lum_name) {
+                            let c = shared.clone();
+                            let remote_name = info.name.clone();
+                            it.bind_tool(
+                                &lum_name,
+                                ToolImpl::Handler(Box::new(move |args| c.borrow_mut().call_tool(&remote_name, args))),
+                            );
+                        }
+                    }
+                }
             }
             if rpc {
                 let mut next_id: u64 = 1;
@@ -670,6 +728,20 @@ fn pick_format(format: Option<Format>, json: bool) -> Format {
     } else {
         format.unwrap_or(Format::Human)
     }
+}
+
+/// Parse `[PREFIX=]CMD_OR_URL` for `--mcp`. Splits on the first `=` only when
+/// the left side is a valid identifier so commands with `--flag=val` stay intact.
+fn parse_mcp_spec(spec: &str) -> (Option<&str>, &str) {
+    if let Some((lhs, rhs)) = spec.split_once('=') {
+        let valid_ident = !lhs.is_empty()
+            && lhs.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid_ident {
+            return (Some(lhs), rhs);
+        }
+    }
+    (None, spec)
 }
 
 /// The name a file is reported under: the path as given, with `./` removed and `/` separators,
