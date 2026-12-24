@@ -1,0 +1,43 @@
+{
+  "name": "lumvar",
+  "displayName": "Lumvar",
+  "description": "Syntax highlighting, formatting, and LSP diagnostics for Lumvar (.lum) AI agent safety programs.",
+  "version": "0.5.0",
+  "publisher": "veermshah",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/veermshah/lumvar"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages", "Linters", "Formatters"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "lumvar",
+        "aliases": ["Lumvar", "lumvar"],
+        "extensions": [".lum"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "lumvar",
+        "scopeName": "source.lumvar",
+        "path": "./syntaxes/lumvar.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Lumvar",
+      "properties": {
+        "lumvar.lsp.path": {
+          "type": "string",
+          "default": "lumvar",
+          "description": "Path to the `lumvar` CLI binary used for `lumvar lsp`."
+        }
+      }
+    }
+  }
+}

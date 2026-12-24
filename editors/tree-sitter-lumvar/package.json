@@ -1,0 +1,10 @@
+{
+  "name": "tree-sitter-lumvar",
+  "version": "0.5.0",
+  "description": "Tree-sitter grammar for the Lumvar language",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/veermshah/lumvar",
+  "keywords": ["tree-sitter", "lumvar", "llm", "security"],
+  "main": "bindings/node",
+  "files": ["grammar.js", "queries/"]
+}

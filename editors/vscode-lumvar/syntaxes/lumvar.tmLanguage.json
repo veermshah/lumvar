@@ -1,0 +1,76 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Lumvar",
+  "scopeName": "source.lumvar",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#security" },
+    { "include": "#keywords" },
+    { "include": "#builtins" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [{ "name": "comment.line.double-slash.lumvar", "match": "//.*$" }]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.lumvar",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [{ "name": "constant.character.escape.lumvar", "match": "\\\\." }]
+        }
+      ]
+    },
+    "security": {
+      "patterns": [
+        {
+          "name": "entity.other.attribute-name.security.lumvar",
+          "match": "@(?:privileged|egress|untrusted|trusted|secret|public|budget|accuracy)\\b"
+        },
+        {
+          "name": "keyword.control.security.lumvar",
+          "match": "\\b(?:quarantine|speculate|commit|rollback|endorse|endorse_in|approve|declassify)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.lumvar",
+          "match": "\\b(?:model|prefix|tool|schema|const|import|fn|let|return|fork|gen|max|as|json|choice|stop|drop|splice|at|with|if|else|for|in|open|true|false)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.lumvar",
+          "match": "\\b(?:print|len|contains|to_str|trim|rand_uniform|zeros|quant|matmul)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.lumvar",
+          "match": "\\b(?:str|int|float|bool|Ctx|Tensor)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.lumvar", "match": "\\b\\d+(?:\\.\\d+)?(?:[A-Za-z]+)?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.lumvar", "match": "\\+\\+|\\|>|->|==|!=|<=|>=|&&|\\|\\||[+\\-*/=<>!]" }
+      ]
+    }
+  }
+}
