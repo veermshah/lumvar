@@ -157,7 +157,7 @@ fn init_sets_up_an_agent_ready_project() {
     std::fs::write(dir.join("AGENTS.md"), "# Existing rules\n\nKeep this.\n").unwrap();
     let (code, out, err) = lumvar(&["init", dir.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}{err}");
-    for f in ["LUMVAR.md", "AGENTS.md", "CLAUDE.md", ".claude/skills/lumvar/SKILL.md", ".mcp.json", "main.lum"] {
+    for f in ["LUMVAR.md", "AGENTS.md", "CLAUDE.md", ".claude/skills/lumvar/SKILL.md", ".agents/skills/lumvar/SKILL.md", ".cursor/rules/lumvar.mdc", ".cursor/mcp.json", ".mcp.json", "main.lum", "lumvar.policy.toml"] {
         assert!(dir.join(f).exists(), "{f} missing");
     }
     let agents = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
@@ -165,6 +165,8 @@ fn init_sets_up_an_agent_ready_project() {
     assert!(std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap().contains("@AGENTS.md"));
     let mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".mcp.json")).unwrap()).unwrap();
     assert!(mcp["mcpServers"]["lumvar"]["args"].as_array().unwrap().iter().any(|a| a == "mcp"));
+    let cursor_mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".cursor/mcp.json")).unwrap()).unwrap();
+    assert!(cursor_mcp["mcpServers"]["lumvar"]["args"].as_array().unwrap().iter().any(|a| a == "mcp"));
     // Running init twice keeps one Lumvar section.
     let (code, _, _) = lumvar(&["init", dir.to_str().unwrap()]);
     assert_eq!(code, 0);
@@ -172,9 +174,9 @@ fn init_sets_up_an_agent_ready_project() {
     assert_eq!(agents.matches("<!-- lumvar:start -->").count(), 1);
     // The starter program checks and passes the audit.
     let main = dir.join("main.lum");
-    let (code, _, err) = lumvar(&["check", main.to_str().unwrap()]);
-    assert_eq!(code, 0, "{err}");
-    let (code, _, err) = lumvar(&["audit", main.to_str().unwrap()]);
+    let (code, out, err) = lumvar(&["check", main.to_str().unwrap(), "--require-policy"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, _, err) = lumvar(&["audit", main.to_str().unwrap(), "--require-policy"]);
     assert_eq!(code, 0, "{err}");
     // It runs on the simulator with placeholder tools, and fails closed without them.
     let (code, _, err) = lumvar(&["run", main.to_str().unwrap(), "--stats", "--mock-tools"]);
@@ -182,6 +184,22 @@ fn init_sets_up_an_agent_ready_project() {
     let (code, _, err) = lumvar(&["run", main.to_str().unwrap()]);
     assert_eq!(code, 3, "{err}");
     assert!(err.contains("not bound"), "{err}");
+}
+
+#[test]
+fn init_in_existing_app_repo_uses_lumvar_subdir() {
+    let dir = tmpdir("init_pyrepo");
+    std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    let (code, out, err) = lumvar(&["init", dir.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!dir.join("main.lum").exists(), "should not clutter repo root with main.lum");
+    assert!(!dir.join("lumvar.policy.toml").exists(), "policy belongs with agent.lum in lumvar/");
+    assert!(dir.join("lumvar/agent.lum").exists());
+    assert!(dir.join("lumvar/lumvar.policy.toml").exists());
+    let (code, out, err) = lumvar(&["check", dir.join("lumvar/agent.lum").to_str().unwrap(), "--require-policy"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, _, err) = lumvar(&["audit", dir.join("lumvar/agent.lum").to_str().unwrap(), "--require-policy"]);
+    assert_eq!(code, 0, "{err}");
 }
 
 #[test]

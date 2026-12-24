@@ -22,7 +22,7 @@ const EXIT_CODES_HELP: &str = "Exit codes:
 
 
 #[derive(Parser)]
-#[command(name = "lumvar", version, about = "Lumvar: a language where LLM contexts are typed, linear values and the compiler proves KV-cache memory, cost, and numeric accuracy.", after_help = EXIT_CODES_HELP)]
+#[command(name = "lumvar", version, about = "Lumvar: a compile-time safety language for AI agents — prove prompt-injection safety, data-leak prevention, and resource budgets before anything runs.", after_help = EXIT_CODES_HELP)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -58,7 +58,7 @@ enum Format {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once; boxing would only obscure the clap derive
 enum Cmd {
-    /// Type-check programs and run the static planner (budgets, context length, splice costs).
+    /// Type-check programs, verify prompt-injection safety (information flow), and check resource budgets.
     /// Accepts files and directories (searched recursively for `*.lum`).
     #[command(after_help = EXIT_CODES_HELP)]
     Check {
