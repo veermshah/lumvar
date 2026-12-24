@@ -26,7 +26,7 @@ Files included:
 
 `server.json` is already prepared with npm (`lumvar`) and PyPI (`lumvar`) stdio packages, and ownership markers are added in `scripts/package.py` (`"mcpName": "io.github.veermshah/lumvar"`) and `packaging/python/README.md` (`mcp-name: io.github.veermshah/lumvar`).
 
-Once the next npm/PyPI release (`0.3.1+`) is published with those markers:
+Once the next npm/PyPI release (`0.4.0+`) is published with those markers:
 
 ```sh
 brew install mcp-publisher

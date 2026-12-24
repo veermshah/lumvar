@@ -48,6 +48,20 @@ jobs:
           sed -i "0,/^version = \".*\"/s//version = \"$new\"/" Cargo.toml
           sed -i "s/\(lumvar-[a-z]* = { path = \"crates\/lumvar-[a-z]*\", version = \)\"[^\"]*\"/\1\"$new\"/" Cargo.toml
           cargo update --workspace
+          python3 -c '
+          import json, pathlib, sys
+          v = sys.argv[1]
+          for p in ("server.json", ".claude-plugin/marketplace.json", "plugins/lumvar/.claude-plugin/plugin.json"):
+              path = pathlib.Path(p)
+              if not path.exists():
+                  continue
+              data = json.loads(path.read_text())
+              data["version"] = v
+              for pkg in data.get("packages", []):
+                  if "version" in pkg:
+                      pkg["version"] = v
+              path.write_text(json.dumps(data, indent=2) + "\n")
+          ' "$new"
           git config user.name "Veer Shah"
           git config user.email "84329659+veermshah@users.noreply.github.com"
           git commit -am "Release v$new" || true

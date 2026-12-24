@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "lumvar",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Compile-time prompt-injection and data-leak verification for AI agents.",
   "owner": {
     "name": "Veer Shah",
