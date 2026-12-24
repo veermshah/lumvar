@@ -1829,3 +1829,45 @@ fn lsp_stdio_diagnostics_hover_and_formatting() {
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));
 }
+
+#[test]
+fn record_and_replay_cassette_roundtrip() {
+    let d = scratch("cassette_roundtrip");
+    std::fs::write(
+        d.join("agent.lum"),
+        r#"
+model claude = "claude-sonnet-5-5"
+tool fetch_items() -> [str<=32; <=4] @trusted
+tool read_note() -> str<=64
+fn main() -> str<=32 {
+  let items = fetch_items()
+  let note = read_note()
+  let base = open claude
+  let (base, pick) = quarantine base {
+    let (c, out) = gen base ++ note max 16
+    trim(out)
+  }
+  drop base
+  return endorse_in(pick, items, "fallback")
+}
+"#,
+    )
+    .unwrap();
+    let cassette = d.join("cassette.json");
+    let (code, rec_out, err) = lumvar_in(
+        &d,
+        &["run", "agent.lum", "--mock-tools", "--record", cassette.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(code, 0, "{rec_out}\n{err}");
+    let rec_json: serde_json::Value = serde_json::from_str(&rec_out).unwrap();
+
+    // Replay without --mock-tools, plus --adversarial injection payloads!
+    let (code, rep_out, err) = lumvar_in(
+        &d,
+        &["run", "agent.lum", "--replay", cassette.to_str().unwrap(), "--adversarial", "--json"],
+    );
+    assert_eq!(code, 0, "{rep_out}\n{err}");
+    let rep_json: serde_json::Value = serde_json::from_str(&rep_out).unwrap();
+    assert_eq!(rep_json["result"], rec_json["result"]);
+    assert_eq!(rep_json["engine"], "fixture");
+}

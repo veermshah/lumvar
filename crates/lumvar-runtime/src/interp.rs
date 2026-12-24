@@ -160,6 +160,10 @@ pub struct Interp<'a> {
     call_path: Vec<Span>,
     /// Structured execution trace events (written to `--trace-out FILE.jsonl`).
     pub trace: Vec<TraceEvent>,
+    /// Recorded tool outputs `(is_list_ret, values)` for `--record` cassettes.
+    pub recorded_tools: std::collections::BTreeMap<String, (bool, Vec<serde_json::Value>)>,
+    /// Recorded `gen` outputs for `--record` cassettes.
+    pub recorded_gens: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     start_time: std::time::Instant,
 }
@@ -237,6 +241,8 @@ impl<'a> Interp<'a> {
             flow_report: None,
             call_path: vec![],
             trace: vec![],
+            recorded_tools: std::collections::BTreeMap::new(),
+            recorded_gens: vec![],
             #[cfg(not(target_arch = "wasm32"))]
             start_time: std::time::Instant::now(),
         }
@@ -275,9 +281,30 @@ impl<'a> Interp<'a> {
         self.output.push(s);
     }
 
+    /// Build a fixture/cassette JSON object (`{"tools": ..., "gens": [...]}`) from recorded calls.
+    pub fn cassette_json(&self) -> serde_json::Value {
+        let mut tools = serde_json::Map::new();
+        for (name, (is_list, vals)) in &self.recorded_tools {
+            let v = if *is_list {
+                vals.first().cloned().unwrap_or_else(|| serde_json::json!([]))
+            } else if vals.len() == 1 {
+                vals[0].clone()
+            } else {
+                serde_json::Value::Array(vals.clone())
+            };
+            tools.insert(name.clone(), v);
+        }
+        serde_json::json!({
+            "tools": serde_json::Value::Object(tools),
+            "gens": self.recorded_gens,
+        })
+    }
+
     /// Register prefixes and run `entry` with the given arguments.
     pub fn run(&mut self, entry: &str, args: Vec<Value>) -> R<Value> {
         self.trace.clear();
+        self.recorded_tools.clear();
+        self.recorded_gens.clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.start_time = std::time::Instant::now();
@@ -644,6 +671,7 @@ impl<'a> Interp<'a> {
                     Some(Constraint::Choice(opts)) => enforce_choice(&out, opts).map_err(|m| RuntimeError::at(sp, m))?,
                     _ => out,
                 };
+                self.recorded_gens.push(out.clone());
                 let v = match constraint {
                     Some(Constraint::Json(s)) => {
                         let j: serde_json::Value = serde_json::from_str(out.trim()).map_err(|err| RuntimeError::at(sp, format!("model output is not valid JSON for `{}`: {err}\n  output: {}", s.name, out.chars().take(200).collect::<String>())))?;
@@ -920,6 +948,13 @@ impl<'a> Interp<'a> {
             "duration_ms": duration_ms,
         }));
         res.map(|mut out| {
+            let is_list_ret = matches!(ret, Ty::List(_, _));
+            let recorded = match ret {
+                Ty::Str(_) => serde_json::Value::String(out.clone()),
+                _ => serde_json::from_str(&out).unwrap_or_else(|_| serde_json::Value::String(out.clone())),
+            };
+            let entry = self.recorded_tools.entry(name.to_string()).or_insert_with(|| (is_list_ret, Vec::new()));
+            entry.1.push(recorded);
             if adversarial {
                 out.push_str(ADVERSARIAL_PAYLOAD);
             }

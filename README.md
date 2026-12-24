@@ -117,7 +117,7 @@ In an existing Python/TypeScript repo (`pyproject.toml` / `package.json`), `init
 | `lumvar audit PATH` | security audit certificate (`--format human\|json\|sarif\|markdown\|html`, `--baseline`, `--require-policy`) |
 | `lumvar generate PATH --lang python\|ts` | generate typed Python/TS clients backed by `lumvar run --rpc` (no shell scripts) |
 | `lumvar import-mcp --stdio\|--url ...` | introspect an MCP server into `.lum` tool declarations + conservative `lumvar.policy.toml` |
-| `lumvar run FILE --mcp ... --fixtures ...` | run against MCP servers, scripted test fixtures, `--adversarial` injection payloads, or `--trace-out FILE.jsonl` |
+| `lumvar run FILE --mcp ... --fixtures ...` | run against MCP servers, scripted test fixtures (`--record`/`--replay`), `--adversarial` injection payloads, or `--trace-out FILE.jsonl` |
 | `lumvar fmt PATH [--check]` | format `.lum` files in canonical style (`--check` for CI) |
 | `lumvar lsp` | stdio Language Server for VS Code, Cursor, Zed, and Neovim (see [editors/](editors/)) |
 | `lumvar guide` | print the compact single-file language guide ([docs/agent-guide.md](docs/agent-guide.md)) |

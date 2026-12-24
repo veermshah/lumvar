@@ -222,9 +222,12 @@ enum Cmd {
         /// (for simulated runs; never acts on real data).
         #[arg(long)]
         mock_tools: bool,
-        /// JSON fixture file with scripted `tools` outputs and `gens` responses for deterministic testing.
-        #[arg(long, value_name = "FILE")]
+        /// JSON fixture / cassette file with scripted `tools` outputs and `gens` responses for deterministic testing.
+        #[arg(long, alias = "replay", value_name = "FILE")]
         fixtures: Option<PathBuf>,
+        /// Record tool outputs and `gen` responses into a replayable JSON cassette file.
+        #[arg(long, value_name = "FILE")]
+        record: Option<PathBuf>,
         /// Auto-approve `approve(value, prompt)` human-in-the-loop gates (for tests only; fails closed by default).
         #[arg(long)]
         auto_approve: bool,
@@ -519,7 +522,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, fixtures, auto_approve, adversarial, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, trace_out, policy } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, fixtures, record, auto_approve, adversarial, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, trace_out, policy } => {
             let src = load(&file)?;
             let pol = load_policy(&file, &policy, Some(&entry))?;
             let (prog, ck) = match frontend_with(&src, &pol.opts) {
@@ -751,6 +754,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     buf.push('\n');
                 }
                 std::fs::write(tp, buf).map_err(|e| format!("cannot write trace file {}: {e}", tp.display()))?;
+            }
+            if let Some(rp) = &record {
+                let text = serde_json::to_string_pretty(&it.cassette_json()).unwrap() + "\n";
+                std::fs::write(rp, text).map_err(|e| format!("cannot write cassette file {}: {e}", rp.display()))?;
             }
             let output = std::mem::take(&mut it.output);
             let tool_calls: Vec<serde_json::Value> = it.tool_log.iter().map(|(t, a)| serde_json::json!({"tool": t, "args": a})).collect();

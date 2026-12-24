@@ -234,7 +234,7 @@ Tools can also declare structured return types (`schema`, `[T; <=N]`, `int`, `fl
 ## Running for real
 
 - `lumvar run FILE --stats` uses the `sim` engine: deterministic placeholder text, exact accounting. The runtime fails closed: calling an unbound tool is an error unless you pass `--mock-tools`.
-- `lumvar run FILE --fixtures tests.json --adversarial` runs deterministically with scripted tool/gen responses (`{"tools": {...}, "gens": [...]}`) and appends a prompt-injection test payload to every untrusted string tool output.
+- `lumvar run FILE --fixtures tests.json --adversarial` runs deterministically with scripted tool/gen responses (`{"tools": {...}, "gens": [...]}`) and appends a prompt-injection test payload to every untrusted string tool output. Record real runs into a cassette with `--record cassette.json` and replay them in CI with `--replay cassette.json`.
 - `lumvar run FILE --engine anthropic --stats` runs on Claude (`ANTHROPIC_API_KEY`).
 - `lumvar run FILE --engine openai --stats` runs on OpenAI (`OPENAI_API_KEY`).
 - `lumvar run FILE --engine gemini --stats` runs on Google Gemini (`GEMINI_API_KEY`).
