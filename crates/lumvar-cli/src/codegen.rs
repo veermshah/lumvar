@@ -291,6 +291,7 @@ def run_rpc(
     args_dict: dict[str, Any],
     *,
     tools: Any = None,
+    approve: Optional[Callable[[str, Any], Any]] = None,
     decode: Callable[[Any], T] = lambda x: x,
     engine: str = "sim",
     model: Optional[str] = None,
@@ -347,6 +348,18 @@ def run_rpc(
                         reply = {"type": "tool_result", "id": call_id, "ok": False, "error": str(exc)}
                 proc.stdin.write(json.dumps(reply) + "\n")
                 proc.stdin.flush()
+            elif msg.get("type") == "approve_request":
+                req_id = msg["id"]
+                if approve is None:
+                    reply = {"type": "approve_result", "id": req_id, "approved": False}
+                else:
+                    try:
+                        ok = bool(approve(msg.get("prompt", ""), msg.get("value")))
+                    except Exception:
+                        ok = False
+                    reply = {"type": "approve_result", "id": req_id, "approved": ok}
+                proc.stdin.write(json.dumps(reply) + "\n")
+                proc.stdin.flush()
             elif msg.get("type") == "done":
                 done = msg
                 break
@@ -369,6 +382,7 @@ async def arun_rpc(
     args_dict: dict[str, Any],
     *,
     tools: Any = None,
+    approve: Optional[Callable[[str, Any], Any]] = None,
     decode: Callable[[Any], T] = lambda x: x,
     engine: str = "sim",
     model: Optional[str] = None,
@@ -425,6 +439,21 @@ async def arun_rpc(
                         reply = {"type": "tool_result", "id": call_id, "ok": False, "error": str(exc)}
                 proc.stdin.write((json.dumps(reply) + "\n").encode("utf-8"))
                 await proc.stdin.drain()
+            elif msg.get("type") == "approve_request":
+                req_id = msg["id"]
+                if approve is None:
+                    reply = {"type": "approve_result", "id": req_id, "approved": False}
+                else:
+                    try:
+                        res = approve(msg.get("prompt", ""), msg.get("value"))
+                        if inspect.isawaitable(res):
+                            res = await res
+                        ok = bool(res)
+                    except Exception:
+                        ok = False
+                    reply = {"type": "approve_result", "id": req_id, "approved": ok}
+                proc.stdin.write((json.dumps(reply) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
             elif msg.get("type") == "done":
                 done = msg
                 break
@@ -479,6 +508,7 @@ export interface RunOptions {
   requirePolicy?: boolean;
   programPath?: string;
   extraArgs?: string[];
+  approve?: (prompt: string, value: unknown) => boolean | Promise<boolean>;
 }
 
 type ToolMap = Record<string, ((args: Record<string, any>) => any) | undefined>;
@@ -548,6 +578,16 @@ export async function runRpc<T>(
           }
         }
         proc.stdin.write(JSON.stringify(reply) + "\n");
+      } else if (msg.type === "approve_request") {
+        let approved = false;
+        if (options.approve) {
+          try {
+            approved = Boolean(await options.approve(String(msg.prompt ?? ""), msg.value));
+          } catch {
+            approved = false;
+          }
+        }
+        proc.stdin.write(JSON.stringify({ type: "approve_result", id: msg.id, approved }) + "\n");
       } else if (msg.type === "done") {
         done = msg;
         break;

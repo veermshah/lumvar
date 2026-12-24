@@ -153,6 +153,18 @@ pub fn audit(code: &str, policy_toml: &str, strict: bool) -> String {
                     fmt_bits(c.bits),
                     c.times
                 )),
+                "endorse_in" => out.push_str(&format!(
+                    "  endorse_in line {:<4} trusted allowlist (≤{} options), {} bit(s) x {} run(s)\n",
+                    line(c.span),
+                    c.options.map(|o| o.to_string()).unwrap_or_else(|| "?".into()),
+                    fmt_bits(c.bits),
+                    c.times
+                )),
+                "approve" => out.push_str(&format!(
+                    "  approve   line {:<4} human-in-the-loop gate (up to {} run(s))\n",
+                    line(c.span),
+                    c.times
+                )),
                 _ => out.push_str(&format!("  declassify line {}\n", line(c.span))),
             }
         }

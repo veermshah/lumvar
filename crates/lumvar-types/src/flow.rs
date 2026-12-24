@@ -1514,6 +1514,70 @@ impl<'a> An<'a> {
             return FVal::data(src.join(joined));
         }
         match n {
+            "endorse_in" if args.len() == 3 => {
+                let vx = self.eval(st, &args[0]);
+                let vlist = self.eval(st, &args[1]);
+                let vfall = self.eval(st, &args[2]);
+                let pc = st.eff_pc();
+                if pc.untrusted {
+                    let d = Diagnostic::error("L0405", span, "`endorse_in` runs on a path that depends on untrusted data");
+                    let d = self.with_path(d, pc, false, span, "so it decides whether this `endorse_in` runs".to_string());
+                    self.push(d.note("robust declassification: an attacker must not decide what gets upgraded").help("move `endorse_in` out of the branch so a trusted path executes it"));
+                }
+                let ll = vlist.label();
+                if ll.untrusted {
+                    let d = Diagnostic::error("L0400", args[1].span, "allowlist argument of `endorse_in` must be trusted");
+                    let d = self.with_path(d, ll, false, args[1].span, "it defines the allowed values for `endorse_in`".to_string());
+                    self.push(d.note("an attacker who controls the allowlist could admit arbitrary values"));
+                }
+                let fl = vfall.label();
+                if fl.untrusted {
+                    let d = Diagnostic::error("L0400", args[2].span, "fallback argument of `endorse_in` must be trusted");
+                    let d = self.with_path(d, fl, false, args[2].span, "it is used as the fallback value for `endorse_in`".to_string());
+                    self.push(d.note("the fallback is returned on mismatch and must come from trusted input"));
+                }
+                let bound_n = match self.ck.ty(&args[1]) {
+                    Ty::List(_, n) => *n as usize,
+                    _ => 0,
+                };
+                let opts = bound_n + 1;
+                let l = vx.label();
+                let bits = if l.untrusted { (opts.max(1) as f64).log2() } else { 0.0 };
+                let key = self.key(span);
+                let mult = self.mult;
+                let calls = key.0.clone();
+                let c = self.casts.entry(key).or_insert(CastUse { kind: "endorse_in", span, options: Some(opts), bits: 0.0, times: mult, calls, untrusted: false, choices: None });
+                c.bits = c.bits.max(bits);
+                c.times = c.times.max(mult);
+                c.untrusted |= l.untrusted;
+                let out_l = l.join(ll).join(fl);
+                FVal::Data { label: Label { untrusted: false, u_src: None, u_path: None, ..out_l }, choices: None }
+            }
+            "approve" if args.len() == 2 => {
+                let vx = self.eval(st, &args[0]);
+                let vp = self.eval(st, &args[1]);
+                let pc = st.eff_pc();
+                if pc.untrusted {
+                    let d = Diagnostic::error("L0405", span, "`approve` runs on a path that depends on untrusted data");
+                    let d = self.with_path(d, pc, false, span, "so it decides whether this `approve` runs".to_string());
+                    self.push(d.note("an attacker must not decide whether a human approval prompt is skipped or triggered"));
+                }
+                let pl = vp.label();
+                if pl.untrusted {
+                    let d = Diagnostic::error("L0400", args[1].span, "prompt argument of `approve` must be trusted (an attacker must not forge what the human sees)");
+                    let d = self.with_path(d, pl, false, args[1].span, "it becomes the human approval prompt".to_string());
+                    self.push(d.note("use a static literal or trusted template for the approval prompt"));
+                }
+                let l = vx.label();
+                let key = self.key(span);
+                let mult = self.mult;
+                let calls = key.0.clone();
+                let c = self.casts.entry(key).or_insert(CastUse { kind: "approve", span, options: None, bits: 0.0, times: mult, calls, untrusted: false, choices: None });
+                c.times = c.times.max(mult);
+                c.untrusted |= l.untrusted;
+                let out_l = l.join(pl);
+                FVal::Data { label: Label { untrusted: false, u_src: None, u_path: None, ..out_l }, choices: None }
+            }
             "endorse" | "declassify" if args.len() == 1 => {
                 let v = self.eval(st, &args[0]);
                 let l = v.label();

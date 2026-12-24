@@ -207,6 +207,9 @@ enum Cmd {
         /// JSON fixture file with scripted `tools` outputs and `gens` responses for deterministic testing.
         #[arg(long, value_name = "FILE")]
         fixtures: Option<PathBuf>,
+        /// Auto-approve `approve(value, prompt)` human-in-the-loop gates (for tests only; fails closed by default).
+        #[arg(long)]
+        auto_approve: bool,
         /// Append a prompt-injection test payload to every untrusted string tool output.
         #[arg(long)]
         adversarial: bool,
@@ -470,7 +473,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, fixtures, adversarial, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, policy } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, fixtures, auto_approve, adversarial, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, policy } => {
             let src = load(&file)?;
             let pol = load_policy(&file, &policy, Some(&entry))?;
             let (prog, ck) = match frontend_with(&src, &pol.opts) {
@@ -560,6 +563,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             it.set_flow_report(std::rc::Rc::new(flow_report));
             it.echo = !(json || rpc);
             it.mock_tools = mock_tools;
+            it.auto_approve = auto_approve;
             if let Some(fs) = &fixture_set {
                 core::bind_fixtures(&mut it, &ck, fs);
             }
@@ -599,11 +603,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
             if rpc {
-                let mut next_id: u64 = 1;
+                let next_id = std::rc::Rc::new(std::cell::Cell::new(1u64));
+                let rpc_id = next_id.clone();
                 it.rpc_handler = Some(Box::new(move |tool_name, tool_args| {
                     use std::io::{BufRead, Write};
-                    let id = next_id;
-                    next_id += 1;
+                    let id = rpc_id.get();
+                    rpc_id.set(id + 1);
                     let req = serde_json::json!({
                         "type": "tool_call",
                         "id": id,
@@ -644,6 +649,44 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         }
                     }
                 }));
+                if !auto_approve {
+                    let app_id = next_id;
+                    it.approval_handler = Some(Box::new(move |prompt, value| {
+                        use std::io::{BufRead, Write};
+                        let id = app_id.get();
+                        app_id.set(id + 1);
+                        let req = serde_json::json!({
+                            "type": "approve_request",
+                            "id": id,
+                            "prompt": prompt,
+                            "value": lumvar_runtime::value_to_json(value),
+                        });
+                        {
+                            let mut out = std::io::stdout().lock();
+                            writeln!(out, "{}", serde_json::to_string(&req).unwrap()).map_err(|e| format!("rpc stdout write failed: {e}"))?;
+                            out.flush().map_err(|e| format!("rpc stdout flush failed: {e}"))?;
+                        }
+                        let stdin = std::io::stdin();
+                        let mut stdin = stdin.lock();
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            let n = stdin.read_line(&mut line).map_err(|e| format!("rpc stdin read failed: {e}"))?;
+                            if n == 0 {
+                                return Err(format!("rpc host closed stdin while awaiting approval for `{prompt}` (id {id})"));
+                            }
+                            if line.trim().is_empty() {
+                                continue;
+                            }
+                            let msg: serde_json::Value = serde_json::from_str(&line).map_err(|e| format!("invalid rpc approve_result JSON: {e}"))?;
+                            let got_id = msg.get("id").and_then(|v| v.as_u64());
+                            if got_id != Some(id) {
+                                return Err(format!("rpc id mismatch: expected {id}, got {got_id:?}"));
+                            }
+                            return Ok(msg.get("approved").and_then(|v| v.as_bool()).unwrap_or(false));
+                        }
+                    }));
+                }
             }
             let result = it.run(&entry, entry_args);
             let output = std::mem::take(&mut it.output);
@@ -958,6 +1001,18 @@ fn audit(paths: &[PathBuf], entry: Option<&str>, format: Format, baseline: Optio
                                 c.options.map(|o| o.to_string()).unwrap_or_else(|| "unbounded".into()),
                                 c.times,
                                 fmt_bits(c.bits)
+                            ),
+                            "endorse_in" => println!(
+                                "  endorse_in line {:<4} pick from trusted allowlist (≤{} options), up to {} run(s) ({} bit(s) each)",
+                                line(c.span),
+                                c.options.map(|o| o.to_string()).unwrap_or_else(|| "?".into()),
+                                c.times,
+                                fmt_bits(c.bits)
+                            ),
+                            "approve" => println!(
+                                "  approve   line {:<4} human-in-the-loop gate (up to {} run(s))",
+                                line(c.span),
+                                c.times
                             ),
                             _ => println!("  declassify line {}", line(c.span)),
                         }

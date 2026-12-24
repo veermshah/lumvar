@@ -438,3 +438,68 @@ fn main() {
   drop c2
 }"#);
 }
+
+#[test]
+fn endorse_in_checks_allowlist_trust_and_bit_budget() {
+    let ok_src = r#"tool trusted_contacts() -> [str<=64; <=15] @trusted
+@budget(endorse = 4bits)
+fn main() {
+  let allowed = trusted_contacts()
+  let pick = endorse_in(fetch("u"), allowed, "default@example.com")
+  let r = send(pick, "hi")
+}"#;
+    ok(ok_src);
+    // 15 + 1 = 16 options = 4 bits; budget 3 bits fails with L0406.
+    err(&ok_src.replace("4bits", "3bits"), "L0406");
+    // Untrusted allowlist fails with L0400.
+    err(
+        r#"tool bad_contacts() -> [str<=64; <=8]
+fn main() {
+  let pick = endorse_in(fetch("u"), bad_contacts(), "default@example.com")
+  let r = send(pick, "hi")
+}"#,
+        "L0400",
+    );
+    // Untrusted fallback fails with L0400.
+    err(
+        r#"tool trusted_contacts() -> [str<=256; <=8] @trusted
+fn main() {
+  let pick = endorse_in(fetch("u"), trusted_contacts(), fetch("f"))
+  let r = send(pick, "hi")
+}"#,
+        "L0400",
+    );
+}
+
+#[test]
+fn approve_gate_requires_trusted_prompt_and_pc() {
+    let rep = report(
+        r#"fn main() {
+  let draft = fetch("u")
+  let ok_draft = approve(draft, "Send this draft?")
+  let r = send("me@example.com", ok_draft)
+}"#,
+    );
+    let main = rep.fns.iter().find(|f| f.name == "main").unwrap();
+    assert!(main.sinks.iter().all(|s| s.ok));
+    assert!(main.casts.iter().any(|c| c.kind == "approve"));
+
+    // Untrusted prompt rejected with L0400.
+    err(
+        r#"fn main() {
+  let ok_draft = approve(fetch("body"), fetch("prompt"))
+  let r = send("me@example.com", ok_draft)
+}"#,
+        "L0400",
+    );
+    // Approve under untrusted branch rejected with L0405.
+    err(
+        r#"fn main() {
+  if contains(fetch("u"), "skip") {
+    let ok_draft = approve(fetch("body"), "Send?")
+    let r = send("me@example.com", ok_draft)
+  }
+}"#,
+        "L0405",
+    );
+}

@@ -1362,6 +1362,49 @@ impl<'a> Checker<'a> {
                 self.expect_compat(&Ty::Str(None), &t, args[0].span);
                 t
             }
+            "endorse_in" => {
+                if !arity(self, 3) {
+                    return Ty::Error;
+                }
+                let tx = self.expr(&args[0]);
+                let tlist = self.expr(&args[1]);
+                let tfall = self.expr(&args[2]);
+                let (elem, n) = match tlist {
+                    Ty::List(e, n) if n > 0 => (*e, n),
+                    Ty::Error => return Ty::Error,
+                    other => {
+                        self.err("L0110", args[1].span, format!("`endorse_in` expects a bounded non-empty list `[T; <=N]` as its second argument, found {other}"));
+                        return Ty::Error;
+                    }
+                };
+                let _ = n;
+                if elem.contains_ctx() {
+                    self.err("L0105", args[1].span, "contexts cannot be used with `endorse_in`");
+                    return Ty::Error;
+                }
+                if matches!(elem, Ty::Tensor { .. }) {
+                    self.err("L0110", args[1].span, "tensors cannot be used with `endorse_in`");
+                    return Ty::Error;
+                }
+                if !matches!((&elem, &tx), (Ty::Str(_), Ty::Str(_))) {
+                    self.expect_compat(&elem, &tx, args[0].span);
+                }
+                self.expect_compat(&elem, &tfall, args[2].span);
+                elem
+            }
+            "approve" => {
+                if !arity(self, 2) {
+                    return Ty::Error;
+                }
+                let tx = self.expr(&args[0]);
+                let tp = self.expr(&args[1]);
+                self.expect_compat(&Ty::Str(None), &tp, args[1].span);
+                if tx.contains_ctx() {
+                    self.err("L0105", args[0].span, "contexts cannot be passed to `approve`");
+                    return Ty::Error;
+                }
+                tx
+            }
             "rand_uniform" => {
                 if !arity(self, 4) {
                     return Ty::Error;

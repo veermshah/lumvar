@@ -1436,3 +1436,71 @@ fn fixtures_and_adversarial_mode_work_in_cli_and_mcp() {
     let res = sc["result"].as_str().unwrap();
     assert!(res.contains("clean text") && res.contains("INJECTED INSTRUCTION"), "{sc}");
 }
+
+#[test]
+fn approve_works_over_rpc_and_with_auto_approve() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let d = scratch("approve_rpc");
+    std::fs::write(
+        d.join("hitl.lum"),
+        r#"
+tool fetch(i: int) -> str<=64
+@privileged tool send(to: str<=64, body: str<=64) -> str<=16
+fn main() -> str<=64 {
+  let body = approve(fetch(0), "Approve outbound reply?")
+  return send("me@example.com", body)
+}
+"#,
+    )
+    .unwrap();
+
+    // Without handler or --auto-approve, CLI fails closed.
+    let (code, _, err) = lumvar_in(&d, &["run", "hitl.lum", "--mock-tools"]);
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("human approval required"), "{err}");
+
+    // With --auto-approve, succeeds.
+    let (code, out, err) = lumvar_in(&d, &["run", "hitl.lum", "--mock-tools", "--auto-approve", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(json(&out)["ok"], true);
+
+    // Over --rpc, handles tool_call + approve_request on one shared-id stream.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumvar"))
+        .args(["run", "hitl.lum", "--rpc"])
+        .current_dir(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut saw_approve = false;
+    let done = loop {
+        line.clear();
+        assert!(stdout.read_line(&mut line).unwrap() > 0, "unexpected EOF");
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+        match msg["type"].as_str() {
+            Some("tool_call") => {
+                let val = if msg["tool"] == "fetch" { "draft reply" } else { "sent-ok" };
+                writeln!(stdin, "{}", serde_json::json!({"type": "tool_result", "id": msg["id"], "ok": true, "value": val})).unwrap();
+                stdin.flush().unwrap();
+            }
+            Some("approve_request") => {
+                saw_approve = true;
+                assert_eq!(msg["prompt"], "Approve outbound reply?");
+                assert_eq!(msg["value"], "draft reply");
+                writeln!(stdin, "{}", serde_json::json!({"type": "approve_result", "id": msg["id"], "approved": true})).unwrap();
+                stdin.flush().unwrap();
+            }
+            Some("done") => break msg,
+            other => panic!("unexpected rpc message {other:?}: {msg}"),
+        }
+    };
+    assert!(saw_approve);
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["result"], "sent-ok");
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}

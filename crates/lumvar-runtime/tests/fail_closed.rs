@@ -412,3 +412,69 @@ fn main() {
     it.run("main", vec![]).unwrap();
     assert!(it.output[0] == "a" || it.output[0] == "b", "{:?}", it.output);
 }
+
+#[test]
+fn endorse_in_falls_back_on_non_member() {
+    let src = r#"
+tool fetch(i: int) -> str<=64
+tool allowlist() -> [str<=64; <=4] @trusted
+@privileged tool send(to: str<=64) -> str<=32
+fn main() {
+  let picked = endorse_in(fetch(0), allowlist(), "fallback@example.com")
+  print(send(picked))
+}
+"#;
+    let (prog, ck, _) = lumvar_types::frontend(src).unwrap();
+    let run_case = |ret: &'static str| {
+        let mut eng = sim_engine();
+        let mut it = Interp::new(&prog, &ck, &mut eng);
+        it.echo = false;
+        it.bind_tool("fetch", ToolImpl::Func(Box::new(move |_| ret.into())));
+        it.bind_tool("allowlist", ToolImpl::Func(Box::new(|_| r#"["alice@example.com", "bob@example.com"]"#.into())));
+        it.bind_tool("send", ToolImpl::Func(Box::new(|v: &[Value]| v[0].to_string())));
+        it.run("main", vec![]).unwrap();
+        it.output[0].clone()
+    };
+    assert_eq!(run_case("alice@example.com"), "alice@example.com");
+    assert_eq!(run_case("mallory@evil.example"), "fallback@example.com");
+}
+
+#[test]
+fn approve_fails_closed_and_honors_handler() {
+    let src = r#"
+tool fetch(i: int) -> str<=64
+@privileged tool send(to: str<=64, body: str<=64) -> str<=16
+fn main() {
+  let body = approve(fetch(0), "Send this reply?")
+  print(send("me@example.com", body))
+}
+"#;
+    let (prog, ck, _) = lumvar_types::frontend(src).unwrap();
+    let bind = |it: &mut Interp| {
+        it.echo = false;
+        it.bind_tool("fetch", ToolImpl::Func(Box::new(|_| "hello".into())));
+        it.bind_tool("send", ToolImpl::Func(Box::new(|v: &[Value]| v[1].to_string())));
+    };
+    // No handler & auto_approve == false -> fail closed.
+    let mut eng = sim_engine();
+    let mut it = Interp::new(&prog, &ck, &mut eng);
+    bind(&mut it);
+    let err = it.run("main", vec![]).unwrap_err();
+    assert!(err.message.contains("human approval required"), "{}", err.message);
+
+    // Handler denies -> fail closed.
+    let mut eng = sim_engine();
+    let mut it = Interp::new(&prog, &ck, &mut eng);
+    bind(&mut it);
+    it.approval_handler = Some(Box::new(|_, _| Ok(false)));
+    let err = it.run("main", vec![]).unwrap_err();
+    assert!(err.message.contains("human approval denied"), "{}", err.message);
+
+    // Handler approves -> runs.
+    let mut eng = sim_engine();
+    let mut it = Interp::new(&prog, &ck, &mut eng);
+    bind(&mut it);
+    it.approval_handler = Some(Box::new(|prompt, v| Ok(prompt == "Send this reply?" && v.to_string() == "hello")));
+    it.run("main", vec![]).unwrap();
+    assert_eq!(it.output, vec!["hello".to_string()]);
+}

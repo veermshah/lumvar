@@ -139,6 +139,11 @@ pub struct Interp<'a> {
     /// Optional fallback handler invoked for any tool not explicitly bound in `tools`
     /// (used by `--rpc` to delegate tool calls over bidirectional NDJSON stdio).
     pub rpc_handler: Option<Box<dyn FnMut(&str, &serde_json::Map<String, serde_json::Value>) -> Result<String, String>>>,
+    /// Optional human-in-the-loop approval callback for `approve(value, prompt)`.
+    /// Returns `Ok(true)` to approve, `Ok(false)` to deny (fails closed).
+    pub approval_handler: Option<Box<dyn FnMut(&str, &Value) -> Result<bool, String>>>,
+    /// Auto-approve `approve(...)` gates when no handler is bound (for tests only; default false).
+    pub auto_approve: bool,
     /// When non-empty, string results returned by any named tool have a prompt-injection
     /// test payload appended (`--adversarial`).
     pub adversarial_tools: std::collections::HashSet<String>,
@@ -211,6 +216,8 @@ impl<'a> Interp<'a> {
             tool_env_args: false,
             tool_timeout: Some(DEFAULT_TOOL_TIMEOUT),
             rpc_handler: None,
+            approval_handler: None,
+            auto_approve: false,
             adversarial_tools: Default::default(),
             endorse_sites: HashMap::new(),
             endorse_by_span: HashMap::new(),
@@ -702,6 +709,37 @@ impl<'a> Interp<'a> {
                 self.check_endorse(&v, sp)?;
                 v
             }
+            "endorse_in" => {
+                let v = self.eval(&args[0])?;
+                let allowed = match self.eval(&args[1])? {
+                    Value::List(items) => items,
+                    other => return Err(RuntimeError::at(args[1].span, format!("`endorse_in` expected a list, found {other}"))),
+                };
+                let fallback = self.eval(&args[2])?;
+                if allowed.iter().any(|item| value_eq(&v, item)) {
+                    v
+                } else {
+                    fallback
+                }
+            }
+            "approve" => {
+                let v = self.eval(&args[0])?;
+                let prompt = self.str_of(&args[1])?;
+                if let Some(h) = self.approval_handler.as_mut() {
+                    match h(&prompt, &v) {
+                        Ok(true) => v,
+                        Ok(false) => return Err(RuntimeError::at(sp, format!("human approval denied for `{prompt}`"))),
+                        Err(m) => return Err(RuntimeError::at(sp, m)),
+                    }
+                } else if self.auto_approve {
+                    v
+                } else {
+                    return Err(RuntimeError::at(
+                        sp,
+                        format!("human approval required for `{prompt}` (bind an approval handler, use `--rpc`, or pass `--auto-approve` in tests)"),
+                    ));
+                }
+            }
             "declassify" => self.eval(&args[0])?,
             "to_str" => Value::Str(truncate_tokens(&self.eval(&args[0])?.to_string(), 24)),
             "trim" => Value::Str(self.str_of(&args[0])?.trim().to_string()),
@@ -1062,6 +1100,23 @@ pub fn json_to_value(ck: &Checked, t: &Ty, j: &serde_json::Value) -> Result<Valu
         }
         (t, j) => return Err(format!("expected {t}, got {j}")),
     })
+}
+
+pub fn value_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Unit, Value::Unit) => true,
+        (Value::List(x), Value::List(y)) | (Value::Tuple(x), Value::Tuple(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| value_eq(p, q))
+        }
+        (Value::Record(n1, f1), Value::Record(n2, f2)) => {
+            n1 == n2 && f1.len() == f2.len() && f1.iter().zip(f2).all(|((k1, v1), (k2, v2))| k1 == k2 && value_eq(v1, v2))
+        }
+        _ => false,
+    }
 }
 
 pub fn value_to_json(v: &Value) -> serde_json::Value {
