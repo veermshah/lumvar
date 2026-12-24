@@ -112,7 +112,14 @@ In an existing Python/TypeScript repo (`pyproject.toml` / `package.json`), `init
 | `lumvar import-mcp --stdio\|--url ...` | introspect an MCP server into `.lum` tool declarations + conservative `lumvar.policy.toml` |
 | `lumvar run FILE --mcp ... --fixtures ...` | run against MCP servers, scripted test fixtures, or `--adversarial` injection payloads |
 | `lumvar guide` | print the compact single-file language guide ([docs/agent-guide.md](docs/agent-guide.md)) |
-| `lumvar mcp` | stdio MCP server: `lumvar_check`, `lumvar_audit`, `lumvar_plan`, `lumvar_run`, `lumvar_explain`, `lumvar_guide` |
+| `lumvar mcp [--http ADDR]` | MCP server over stdio or remote Streamable HTTP (`lumvar_check`, `lumvar_audit`, `lumvar_plan`, `lumvar_run`, `lumvar_explain`, `lumvar_guide`) |
+
+For **Claude Code**, **Official MCP Registry**, **Claude Connectors**, and **ChatGPT Marketplace** installation and publishing guides, see [docs/marketplace.md](docs/marketplace.md).
+
+```sh
+claude plugin marketplace add https://github.com/veermshah/lumvar
+claude plugin install lumvar@lumvar
+```
 
 ## Install
 

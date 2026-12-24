@@ -96,6 +96,7 @@ def write_npm(out: pathlib.Path, version: str, bins: dict):
         shutil.copy(lic, main)
     meta = {
         "name": "lumvar",
+        "mcpName": "io.github.veermshah/lumvar",
         "version": version,
         "description": DESCRIPTION,
         "keywords": KEYWORDS,

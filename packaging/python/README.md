@@ -24,3 +24,5 @@ Docs and playground: https://lumvar.veermickey.com
 The wheels contain a prebuilt native binary for macOS (arm64, x64), Linux glibc (x64, arm64) and Windows x64. `python -m lumvar` works too.
 
 License: Apache-2.0.
+
+mcp-name: io.github.veermshah/lumvar
