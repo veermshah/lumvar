@@ -66,6 +66,8 @@ What it does:
 | `fail-on-violations` | `true` | Fail on any error or violation, including ones the base branch already had. Set to `false` to adopt the gate in a repository with existing findings and rely on `fail-on-new`. |
 | `upload-sarif` | `true` | Upload to code scanning. Needs `security-events: write`, plus `actions: read` in private repositories. Pull requests from forks get a read-only token, so the action skips the upload for them, and a failed upload never stops the comparison or the gate. |
 | `category` | `lumvar` | SARIF category. |
+| `require-policy` | `false` | Fail with exit code 2 if no `lumvar.policy.toml` applies to an audited file. |
+| `policy` | empty | Path to an extra `lumvar.policy.toml` to merge with discovered policies. |
 
 Outputs: `exit-code`, `sarif-file`, and `riskier` (`true`, `false`, or empty
 without `baseline-ref`).

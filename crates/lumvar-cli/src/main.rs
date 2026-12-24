@@ -37,6 +37,9 @@ enum EngineKind {
     /// Anthropic Messages API (same as --engine http --dialect anthropic,
     /// with https://api.anthropic.com as the default endpoint).
     Anthropic,
+    /// OpenAI Chat Completions API (same as --engine http --dialect openai-chat,
+    /// with https://api.openai.com as the default endpoint).
+    Openai,
 }
 
 /// Output format for `check` and `audit`.
@@ -100,6 +103,8 @@ enum Cmd {
         /// Emit JSON (for engines and tooling).
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        policy: PolicyArgs,
     },
     /// Run a program.
     ///
@@ -173,7 +178,11 @@ enum Cmd {
         policy: PolicyArgs,
     },
     /// Print the inferred signature of every function (including tensor error bounds).
-    Types { file: PathBuf },
+    Types {
+        file: PathBuf,
+        #[command(flatten)]
+        policy: PolicyArgs,
+    },
     /// Security audit: which untrusted or secret data can reach which privileged or egress tools,
     /// and how many bits of untrusted influence `endorse` admits. Exits 1 on any violation.
     /// Accepts files and directories (searched recursively for `*.lum`).
@@ -256,10 +265,6 @@ fn load(path: &Path) -> Result<Source, String> {
     Ok(Source::new(path.display().to_string(), text))
 }
 
-fn frontend(src: &Source) -> Result<(lumvar_syntax::ast::Program, lumvar_types::Checked), ExitCode> {
-    frontend_with(src, &Default::default())
-}
-
 fn frontend_with(src: &Source, opts: &lumvar_types::policy::FlowOptions) -> Result<(lumvar_syntax::ast::Program, lumvar_types::Checked), ExitCode> {
     match lumvar_types::frontend_with(&src.text, opts) {
         Ok((p, c, warns)) => {
@@ -299,9 +304,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             mcp::serve()?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Plan { file, entry, json } => {
+        Cmd::Plan { file, entry, json, policy } => {
             let src = load(&file)?;
-            let (prog, ck) = match frontend(&src) {
+            let pol = load_policy(&file, &policy, entry.as_deref())?;
+            let (prog, ck) = match frontend_with(&src, &pol.opts) {
                 Ok(x) => x,
                 Err(c) => return Ok(c),
             };
@@ -328,9 +334,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(if diags.iter().any(|d| d.is_error()) { ExitCode::from(1) } else { ExitCode::SUCCESS })
         }
-        Cmd::Types { file } => {
+        Cmd::Types { file, policy } => {
             let src = load(&file)?;
-            let (_, ck) = match frontend(&src) {
+            let pol = load_policy(&file, &policy, None)?;
+            let (_, ck) = match frontend_with(&src, &pol.opts) {
                 Ok(x) => x,
                 Err(c) => return Ok(c),
             };
@@ -406,17 +413,27 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     sim = sim_engine();
                     &mut sim
                 }
-                EngineKind::Http | EngineKind::Anthropic => {
+                EngineKind::Http | EngineKind::Anthropic | EngineKind::Openai => {
                     let d = match engine {
                         EngineKind::Anthropic => Dialect::Anthropic,
+                        EngineKind::Openai => Dialect::OpenAiChat,
                         _ => Dialect::parse(&dialect).ok_or(format!("unknown dialect `{dialect}` (expected sglang, vllm, llamacpp, openai, openai-chat or anthropic)"))?,
                     };
                     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-                    let (key, endpoint) = if d == Dialect::Anthropic {
-                        let key = env("ANTHROPIC_API_KEY").or_else(|| env("LUMVAR_API_KEY")).ok_or("set ANTHROPIC_API_KEY to use the Anthropic API")?;
-                        (Some(key), endpoint.unwrap_or_else(|| ANTHROPIC_ENDPOINT.to_string()))
-                    } else {
-                        (env("LUMVAR_API_KEY").or_else(|| env("OPENAI_API_KEY")), endpoint.unwrap_or_else(|| "http://localhost:8080".to_string()))
+                    let (key, endpoint) = match engine {
+                        EngineKind::Anthropic => {
+                            let key = env("ANTHROPIC_API_KEY").or_else(|| env("LUMVAR_API_KEY")).ok_or("set ANTHROPIC_API_KEY to use the Anthropic API")?;
+                            (Some(key), endpoint.unwrap_or_else(|| ANTHROPIC_ENDPOINT.to_string()))
+                        }
+                        EngineKind::Openai => {
+                            let key = env("OPENAI_API_KEY").or_else(|| env("LUMVAR_API_KEY")).ok_or("set OPENAI_API_KEY to use the OpenAI API")?;
+                            (Some(key), endpoint.unwrap_or_else(|| "https://api.openai.com".to_string()))
+                        }
+                        _ if d == Dialect::Anthropic => {
+                            let key = env("ANTHROPIC_API_KEY").or_else(|| env("LUMVAR_API_KEY")).ok_or("set ANTHROPIC_API_KEY to use the Anthropic API")?;
+                            (Some(key), endpoint.unwrap_or_else(|| ANTHROPIC_ENDPOINT.to_string()))
+                        }
+                        _ => (env("LUMVAR_API_KEY").or_else(|| env("OPENAI_API_KEY")), endpoint.unwrap_or_else(|| "http://localhost:8080".to_string())),
                     };
                     let temperature = if d == Dialect::Anthropic {
                         if temperature.is_some() {
@@ -438,6 +455,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             };
             let mut it = Interp::new(&prog, &ck, eng);
+            let (flow_report, _) = lumvar_types::flow::analyze_with(&prog, &ck, &pol.opts);
+            it.set_flow_report(std::rc::Rc::new(flow_report));
             it.mock_tools = mock_tools;
             it.tool_env_args = tool_env_args;
             it.tool_timeout = (tool_timeout > 0).then(|| std::time::Duration::from_secs(tool_timeout));

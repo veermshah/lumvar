@@ -107,3 +107,42 @@ fn plan_marks_hosted_models() {
     assert!(stdout.contains("hosted API"), "{stdout}");
     let _ = std::fs::remove_file(file);
 }
+
+#[test]
+fn run_engine_openai_with_stats() {
+    let reply = json!({
+        "choices": [{"message": {"content": "{\"value\": \"billing\"}"}}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+    })
+    .to_string();
+    let (addr, seen) = serve(vec![(200, reply)]);
+    let file = program("openai-ok");
+    let out = Command::new(env!("CARGO_BIN_EXE_lumvar"))
+        .args(["run", file.to_str().unwrap(), "--engine", "openai", "--endpoint", &addr, "--stats"])
+        .env("OPENAI_API_KEY", "sk-openai-test")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert_eq!(stdout.trim(), "billing");
+    assert!(stderr.contains("engine: openai-chat"), "{stderr}");
+    let seen = seen.lock().unwrap();
+    let (headers, body) = &seen[0];
+    assert!(headers.iter().any(|h| h == "authorization: bearer sk-openai-test"));
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    let _ = std::fs::remove_file(file);
+}
+
+#[test]
+fn run_engine_openai_needs_a_key() {
+    let file = program("openai-nokey");
+    let out = Command::new(env!("CARGO_BIN_EXE_lumvar"))
+        .args(["run", file.to_str().unwrap(), "--engine", "openai", "--endpoint", "http://127.0.0.1:9"])
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("LUMVAR_API_KEY")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("OPENAI_API_KEY"));
+    let _ = std::fs::remove_file(file);
+}

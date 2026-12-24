@@ -308,3 +308,80 @@ fn main() {
     let words: Vec<&str> = it.output[0].split(' ').collect();
     assert!(words.iter().all(|w| *w == "a" || *w == "b"), "{:?}", it.output);
 }
+
+#[test]
+fn structured_tool_returns_parse_and_fail_closed() {
+    let src = r#"
+schema Ticket { id: int, title: str<=32 }
+tool get_ticket(id: int) -> Ticket
+tool count_items() -> int
+tool list_tags() -> [str<=16; <=4]
+tool log_event(t: Ticket) -> ()
+fn main() {
+  let t = get_ticket(7)
+  let n = count_items()
+  let tags = list_tags()
+  log_event(t)
+  print(t.id, t.title, n, len(tags))
+}
+"#;
+    let (prog, ck, _) = lumvar_types::frontend(src).unwrap();
+
+    // Structured returns via ToolImpl::Func work, and ToolImpl::Func receives JSON-encoded records cleanly.
+    let mut eng = sim_engine();
+    let mut it = Interp::new(&prog, &ck, &mut eng);
+    it.echo = false;
+    it.bind_tool("get_ticket", ToolImpl::Func(Box::new(|_| r#"{"id": 42, "title": "outage"}"#.into())));
+    it.bind_tool("count_items", ToolImpl::Func(Box::new(|_| "3".into())));
+    it.bind_tool("list_tags", ToolImpl::Func(Box::new(|_| r#"["p1", "infra"]"#.into())));
+    let seen_ticket = Rc::new(RefCell::new(String::new()));
+    let s = seen_ticket.clone();
+    it.bind_tool("log_event", ToolImpl::Func(Box::new(move |vals: &[Value]| {
+        *s.borrow_mut() = vals[0].to_string();
+        String::new()
+    })));
+    it.run("main", vec![]).unwrap();
+    assert_eq!(it.output, vec!["42 outage 3 2".to_string()]);
+    assert!(seen_ticket.borrow().contains("outage"));
+
+    // --mock-tools (Echo) emits minimal valid JSON for structured/scalar tools.
+    let mut eng = sim_engine();
+    let mut it = Interp::new(&prog, &ck, &mut eng);
+    it.echo = false;
+    it.mock_tools = true;
+    it.run("main", vec![]).unwrap();
+    assert_eq!(it.output, vec!["0  0 0".to_string()]);
+
+    // Invalid JSON from a structured tool fails closed.
+    let mut eng = sim_engine();
+    let mut it = Interp::new(&prog, &ck, &mut eng);
+    it.echo = false;
+    it.mock_tools = true;
+    it.bind_tool("get_ticket", ToolImpl::Func(Box::new(|_| "not json".into())));
+    let err = it.run("main", vec![]).unwrap_err();
+    assert!(err.message.contains("invalid JSON") && err.message.contains("get_ticket"), "{}", err.message);
+}
+
+#[cfg(unix)]
+#[test]
+fn tool_command_receives_structured_args_as_json() {
+    let prog = r#"
+schema Ticket { id: int, title: str<=32 }
+tool get_ticket(id: int) -> Ticket
+tool log_event(t: Ticket) -> str<=256
+fn main() {
+  let t = get_ticket(1)
+  print(log_event(t))
+}
+"#;
+    let (p, ck, _) = lumvar_types::frontend(prog).unwrap();
+    let mut eng = sim_engine();
+    let mut it = Interp::new(&p, &ck, &mut eng);
+    it.echo = false;
+    it.bind_tool("get_ticket", ToolImpl::Func(Box::new(|_| r#"{"id": 9, "title": "bug"}"#.into())));
+    it.bind_tool("log_event", ToolImpl::Command("cat".into()));
+    it.run("main", vec![]).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&it.output[0]).unwrap();
+    assert_eq!(v["t"]["id"], 9);
+    assert_eq!(v["t"]["title"], "bug");
+}

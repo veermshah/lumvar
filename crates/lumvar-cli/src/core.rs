@@ -383,8 +383,8 @@ pub fn policy_json(pol: &PolicyInfo, tools: &[lumvar_types::flow::ToolLabels]) -
 }
 
 /// `lumvar plan --json`, with diagnostics folded in for the MCP server.
-pub fn plan_json(src: &Source, entry: Option<&str>) -> Json {
-    let (prog, ck) = match lumvar_types::frontend(&src.text) {
+pub fn plan_json(src: &Source, entry: Option<&str>, pol: &PolicyInfo) -> Json {
+    let (prog, ck) = match lumvar_types::frontend_with(&src.text, &pol.opts) {
         Ok((p, c, _)) => (p, c),
         Err(d) => return check_failure(src, &d),
     };
@@ -425,6 +425,8 @@ pub fn run_sim_json(src: &Source, entry: &str, args: &[String], pol: &PolicyInfo
     };
     let mut sim = sim_engine();
     let mut it = Interp::new(&prog, &ck, &mut sim);
+    let (flow_report, _) = lumvar_types::flow::analyze_with(&prog, &ck, &pol.opts);
+    it.set_flow_report(std::rc::Rc::new(flow_report));
     it.echo = false;
     // The MCP run tool is a simulation: unbound tools answer with placeholders.
     it.mock_tools = true;
@@ -475,7 +477,11 @@ pub fn parse_args(params: &[(String, Ty)], args: &[String], allow_files: bool) -
             }
             Ty::Int => Value::Int(raw.trim().parse().map_err(|_| format!("`{name}` must be an integer"))?),
             Ty::Float => Value::Float(raw.trim().parse().map_err(|_| format!("`{name}` must be a number"))?),
-            Ty::Bool => Value::Bool(raw.trim() == "true"),
+            Ty::Bool => match raw.trim() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => return Err(format!("`{name}` must be `true` or `false`")),
+            },
             t => return Err(format!("parameter `{name}: {t}` cannot be passed from the command line")),
         });
     }

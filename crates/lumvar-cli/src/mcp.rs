@@ -75,10 +75,13 @@ fn tools() -> Value {
 }
 
 fn load_source(args: &Value) -> Result<Source, String> {
+    let path = args.get("path").and_then(|v| v.as_str());
     if let Some(s) = args.get("source").and_then(|v| v.as_str()) {
-        return Ok(Source::new("input.lum", s));
+        // When both `source` and `path` are provided, use `path` for policy discovery
+        // while checking the unsaved buffer contents.
+        return Ok(Source::new(path.unwrap_or("input.lum"), s));
     }
-    if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+    if let Some(p) = path {
         let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?;
         return Ok(Source::new(p, text));
     }
@@ -119,7 +122,7 @@ pub fn call_tool(name: &str, args: &Value) -> Value {
             match name {
                 "lumvar_check" => json_result(check_json(&src, pol).0),
                 "lumvar_audit" => json_result(audit_json(&src, entry, pol)),
-                "lumvar_plan" => json_result(plan_json(&src, entry)),
+                "lumvar_plan" => json_result(plan_json(&src, entry, &pol)),
                 _ => {
                     let run_args: Vec<String> = args
                         .get("args")

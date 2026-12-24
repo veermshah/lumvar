@@ -41,6 +41,14 @@ inputs:
     description: SARIF category, to keep these results apart from other code scanning tools.
     required: false
     default: lumvar
+  require-policy:
+    description: Fail if no lumvar.policy.toml applies to an audited file.
+    required: false
+    default: "false"
+  policy:
+    description: Path to an extra lumvar.policy.toml file to merge with discovered policies.
+    required: false
+    default: ""
 
 outputs:
   exit-code:
@@ -84,13 +92,22 @@ runs:
       shell: bash
       env:
         LUMVAR_PATHS: ${{ inputs.paths }}
+        REQUIRE_POLICY: ${{ inputs.require-policy }}
+        POLICY_FILE: ${{ inputs.policy }}
       run: |
         set -uo pipefail
         read -r -a paths <<< "$(printf '%s' "$LUMVAR_PATHS" | tr '\n' ' ')"
+        policy_args=()
+        if [ "$REQUIRE_POLICY" = "true" ]; then
+          policy_args+=(--require-policy)
+        fi
+        if [ -n "$POLICY_FILE" ]; then
+          policy_args+=(--policy "$POLICY_FILE")
+        fi
         # Readable log first; its exit code is the same as the SARIF run's.
-        lumvar audit "${paths[@]}" || true
+        lumvar audit "${policy_args[@]}" "${paths[@]}" || true
         sarif="$RUNNER_TEMP/lumvar-audit.sarif"
-        lumvar audit --format sarif "${paths[@]}" > "$sarif"
+        lumvar audit "${policy_args[@]}" --format sarif "${paths[@]}" > "$sarif"
         code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         if [ "$code" -ge 2 ]; then
@@ -117,11 +134,27 @@ runs:
       env:
         LUMVAR_PATHS: ${{ inputs.paths }}
         BASE_REF: ${{ inputs.baseline-ref }}
+        REQUIRE_POLICY: ${{ inputs.require-policy }}
+        POLICY_FILE: ${{ inputs.policy }}
       run: |
         set -uo pipefail
         read -r -a paths <<< "$(printf '%s' "$LUMVAR_PATHS" | tr '\n' ' ')"
+        policy_args=()
+        base_policy_args=()
+        if [ "$REQUIRE_POLICY" = "true" ]; then
+          policy_args+=(--require-policy)
+          base_policy_args+=(--require-policy)
+        fi
+        if [ -n "$POLICY_FILE" ]; then
+          policy_args+=(--policy "$POLICY_FILE")
+          if [ "${POLICY_FILE:0:1}" = "/" ]; then
+            base_policy_args+=(--policy "$POLICY_FILE")
+          else
+            base_policy_args+=(--policy "$PWD/$POLICY_FILE")
+          fi
+        fi
         if [ -z "$BASE_REF" ]; then
-          lumvar audit --format markdown "${paths[@]}" >> "$GITHUB_STEP_SUMMARY" || true
+          lumvar audit "${policy_args[@]}" --format markdown "${paths[@]}" >> "$GITHUB_STEP_SUMMARY" || true
           exit 0
         fi
         base_src="$RUNNER_TEMP/lumvar-baseline-src"
@@ -133,16 +166,16 @@ runs:
         fi
         git worktree add --detach "$base_src" FETCH_HEAD > /dev/null
         # Same relative paths on both sides, so files are matched by name.
-        (cd "$base_src" && lumvar audit --format json "${paths[@]}" > "$base_json")
+        (cd "$base_src" && lumvar audit "${base_policy_args[@]}" --format json "${paths[@]}" > "$base_json")
         code=$?
         if [ "$code" -ge 2 ]; then
           echo "::warning::could not audit $BASE_REF (exit $code); comparing against an empty baseline"
           echo '{"certificate":{}}' > "$base_json"
         fi
         git worktree remove --force "$base_src"
-        lumvar audit --baseline "$base_json" --format markdown "${paths[@]}" >> "$GITHUB_STEP_SUMMARY" || true
+        lumvar audit "${policy_args[@]}" --baseline "$base_json" --format markdown "${paths[@]}" >> "$GITHUB_STEP_SUMMARY" || true
         head_json="$RUNNER_TEMP/lumvar-head.json"
-        lumvar audit --baseline "$base_json" --format json "${paths[@]}" > "$head_json" || true
+        lumvar audit "${policy_args[@]}" --baseline "$base_json" --format json "${paths[@]}" > "$head_json" || true
         riskier="$(jq -r '.diff.riskier' "$head_json")"
         echo "riskier=$riskier" >> "$GITHUB_OUTPUT"
 

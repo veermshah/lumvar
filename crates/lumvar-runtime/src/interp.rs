@@ -670,12 +670,20 @@ impl<'a> Interp<'a> {
         }
         if let Some(sig) = self.ck.tools.get(n).cloned() {
             let vals = args.iter().map(|a| self.eval(a)).collect::<R<Vec<_>>>()?;
-            let bound = sig.ret.str_bound();
-            let out = self.run_tool(n, &sig.params, &vals).map_err(|m| RuntimeError::at(sp, m))?;
-            return Ok(match bound {
-                Some(b) => Value::Str(truncate_tokens(&out, b)),
-                None => Value::Str(out),
-            });
+            let out = self.run_tool(n, &sig.params, &sig.ret, &vals).map_err(|m| RuntimeError::at(sp, m))?;
+            return match &sig.ret {
+                Ty::Str(bound) => Ok(match bound {
+                    Some(b) => Value::Str(truncate_tokens(&out, *b)),
+                    None => Value::Str(out),
+                }),
+                Ty::Unit => Ok(Value::Unit),
+                ret => {
+                    let j: serde_json::Value = serde_json::from_str(out.trim()).map_err(|err| {
+                        RuntimeError::at(sp, format!("tool `{n}` returned invalid JSON for `{ret}`: {err}\n  output: {}", out.chars().take(200).collect::<String>()))
+                    })?;
+                    self.from_json(ret, &j).map_err(|m| RuntimeError::at(sp, format!("tool `{n}` output does not match `{ret}`: {m}")))
+                }
+            };
         }
         let tensor = |v: Value, s: Span| -> R<Rc<Tensor>> {
             match v {
@@ -786,7 +794,7 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn run_tool(&mut self, name: &str, params: &[(String, Ty)], vals: &[Value]) -> Result<String, String> {
+    fn run_tool(&mut self, name: &str, params: &[(String, Ty)], ret: &Ty, vals: &[Value]) -> Result<String, String> {
         let args: serde_json::Map<String, serde_json::Value> = params.iter().zip(vals).map(|((k, _), v)| (k.clone(), value_to_json(v))).collect();
         self.tool_log.push((name.to_string(), vals.iter().map(|v| v.to_string()).collect()));
         let mock = self.mock_tools;
@@ -801,10 +809,14 @@ impl<'a> Interp<'a> {
         };
         match imp {
             ToolImpl::Func(f) => Ok(f(vals)),
-            ToolImpl::Echo => {
-                let parts: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
-                Ok(format!("[{name} result for: {}]", parts.join(", ")))
-            }
+            ToolImpl::Echo => match ret {
+                Ty::Str(_) => {
+                    let parts: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+                    Ok(format!("[{name} result for: {}]", parts.join(", ")))
+                }
+                Ty::Unit => Ok(String::new()),
+                other => Ok(self.shape_of(other).minimal(&mut 0)),
+            },
             ToolImpl::Command(cmd) => {
                 let cmd = cmd.clone();
                 let env: Vec<(String, String)> = if self.tool_env_args { params.iter().zip(vals).map(|((k, _), v)| (format!("LUMVAR_ARG_{}", k.to_uppercase()), v.to_string())).collect() } else { vec![] };
@@ -1027,6 +1039,10 @@ fn value_to_json(v: &Value) -> serde_json::Value {
         Value::Int(i) => (*i).into(),
         Value::Float(f) => serde_json::json!(f),
         Value::Bool(b) => (*b).into(),
+        Value::Unit => serde_json::Value::Null,
+        Value::List(vs) => serde_json::Value::Array(vs.iter().map(value_to_json).collect()),
+        Value::Tuple(vs) => serde_json::Value::Array(vs.iter().map(value_to_json).collect()),
+        Value::Record(_, fs) => serde_json::Value::Object(fs.iter().map(|(k, v)| (k.clone(), value_to_json(v))).collect()),
         other => serde_json::Value::String(other.to_string()),
     }
 }

@@ -894,3 +894,105 @@ fn certificate_records_the_policy_and_sarif_carries_the_exploit_path() {
     assert!(flow.as_array().unwrap().len() >= 3, "{flow}");
     assert!(flow[0]["location"]["message"]["text"].as_str().unwrap().contains("untrusted"), "{flow}");
 }
+
+#[test]
+fn run_enforces_endorse_check_for_policy_only_untrusted_source() {
+    let d = scratch("run_policy_endorse");
+    // Entry param `x` is trusted without a policy and untrusted under this policy.
+    // Static check succeeds because `v` comes from `choice["a", "b"]`; `run` must
+    // succeed with the policy-aware FlowReport loaded (and fail closed if violated).
+    std::fs::write(d.join("lumvar.policy.toml"), "[defaults]\nunlisted_tools = \"deny\"\nentry_params = \"untrusted\"\n").unwrap();
+    std::fs::write(
+        d.join("agent.lum"),
+        "model m = \"org/model-1\" { layers: 2, kv_heads: 2, head_dim: 16 }\nfn main(x: str<=32) {\n  let (c, v) = gen open m ++ x max 8 as choice[\"a\", \"b\"]\n  print(endorse(v))\n  drop c\n}\n",
+    )
+    .unwrap();
+    let (code, out, err) = lumvar_in(&d, &["run", "agent.lum", "--arg", "x=hello"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.trim() == "a" || out.trim() == "b", "{out}");
+
+    // Directly test `Interp` with policy-aware FlowReport: a tool marked
+    // untrusted ONLY by policy refuses an unexpected value at runtime.
+    let src = "tool pick() -> str<=16 @trusted\nfn main() {\n  let v = endorse(pick())\n  print(v)\n}\n";
+    let prog = lumvar_syntax::parse(src).unwrap();
+    let (ck, _) = lumvar_types::check(&prog);
+    // Use `analyze_with` with a policy that marks `pick` untrusted (code skipped `flow` check).
+    let untrusted_pol = lumvar_types::policy::Policy::from_toml("[tools.pick]\nreturns = \"untrusted\"\n").unwrap();
+    let (report, _) = lumvar_types::flow::analyze_with(&prog, &ck, &lumvar_types::policy::FlowOptions::with_policy(untrusted_pol));
+    let mut eng = lumvar_runtime::sim_engine();
+    let mut it = lumvar_runtime::Interp::new(&prog, &ck, &mut eng);
+    it.echo = false;
+    it.set_flow_report(std::rc::Rc::new(report));
+    it.bind_tool("pick", lumvar_runtime::ToolImpl::Func(Box::new(|_| "evil".into())));
+    let err = it.run("main", vec![]).unwrap_err();
+    assert!(err.message.contains("`endorse` refused"), "{}", err.message);
+}
+
+#[test]
+fn plan_and_types_respect_policy() {
+    let d = scratch("plan_policy");
+    std::fs::write(d.join("lumvar.policy.toml"), EXFIL_POLICY).unwrap();
+    std::fs::write(d.join("agent.lum"), EXFIL).unwrap();
+    let (code, _, err) = lumvar_in(&d, &["plan", "agent.lum"]);
+    assert_eq!(code, 1, "plan should reject L0402 under policy: {err}");
+    assert!(err.contains("[L0402]"), "{err}");
+    let (code, _, err) = lumvar_in(&d, &["types", "agent.lum"]);
+    assert_eq!(code, 1, "types should reject L0402 under policy: {err}");
+    assert!(err.contains("[L0402]"), "{err}");
+}
+
+#[test]
+fn mcp_check_with_source_and_path_discovers_subdir_policy() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let d = scratch("mcp_policy_buf");
+    let sub = d.join("agents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("lumvar.policy.toml"), EXFIL_POLICY).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumvar"))
+        .arg("mcp")
+        .current_dir(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let msg = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "lumvar_check",
+            "arguments": {"path": "agents/unsaved.lum", "source": EXFIL}
+        }
+    });
+    let msg2 = serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "lumvar_audit",
+            "arguments": {"path": "agents/unsaved.lum", "source": EXFIL}
+        }
+    });
+    writeln!(stdin, "{msg}").unwrap();
+    writeln!(stdin, "{msg2}").unwrap();
+    drop(stdin);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = lines.next().unwrap().unwrap();
+    let line2 = lines.next().unwrap().unwrap();
+    child.wait().unwrap();
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let sc = &v["result"]["structuredContent"];
+    assert_eq!(sc["ok"], false, "{sc}");
+    assert_eq!(sc["diagnostics"][0]["code"], "L0402", "{sc}");
+    let v2: serde_json::Value = serde_json::from_str(&line2).unwrap();
+    let sc2 = &v2["result"]["structuredContent"];
+    assert_eq!(sc2["ok"], false, "{sc2}");
+    assert!(!sc2["policy"]["files"].as_array().unwrap().is_empty(), "{sc2}");
+}
+
+#[test]
+fn run_rejects_invalid_bool_arg() {
+    let d = scratch("bad_bool_arg");
+    std::fs::write(d.join("b.lum"), "fn main(flag: bool) { print(flag) }\n").unwrap();
+    let (code, _, err) = lumvar_in(&d, &["run", "b.lum", "--arg", "flag=yes"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("true") && err.contains("false"), "{err}");
+}

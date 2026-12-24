@@ -219,7 +219,14 @@ impl<B: Backend> Engine for StoreEngine<B> {
         // context (the planner's bounds depend on it). `t` is the server's
         // token count when it reports an exact one, else the byte measure.
         if t > req.max_tokens {
-            return Err(format!("model output is {t} tokens, over the gen budget of {}", req.max_tokens));
+            return Err(if ntok.is_none() {
+                format!(
+                    "model output is {t} tokens (measured in bytes), over the gen budget of {}; raise `max` or lower `--effort` if thinking hid the server token count",
+                    req.max_tokens
+                )
+            } else {
+                format!("model output is {t} tokens, over the gen budget of {}", req.max_tokens)
+            });
         }
         let n = self.store.append(&m.geom, c, &out, t, None, true)?;
         Ok((n, out))
