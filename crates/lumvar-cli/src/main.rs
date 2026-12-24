@@ -93,9 +93,13 @@ enum Cmd {
     },
     /// Print the compact language guide written for coding agents.
     Guide,
-    /// Run a Model Context Protocol server on stdio (tools: lumvar_check, lumvar_audit, lumvar_plan,
-    /// lumvar_run, lumvar_explain, lumvar_guide).
-    Mcp,
+    /// Run a Model Context Protocol server on stdio (default) or Streamable HTTP (`--http ADDR`).
+    Mcp {
+        /// Serve Streamable HTTP on this address (e.g. 0.0.0.0:8080) instead of stdio.
+        /// Disables server filesystem access and accepts inline `source` + `policy`.
+        #[arg(long, value_name = "ADDR")]
+        http: Option<String>,
+    },
     /// Introspect an MCP server and generate Lumvar `tool` declarations and a starter `lumvar.policy.toml`.
     ImportMcp {
         /// Stdio command to launch the MCP server (e.g. "npx -y @modelcontextprotocol/server-github").
@@ -354,8 +358,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             print!("{}", core::GUIDE);
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Mcp => {
-            mcp::serve()?;
+        Cmd::Mcp { http } => {
+            match http {
+                Some(addr) => mcp::serve_http(&addr)?,
+                None => mcp::serve()?,
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::ImportMcp { stdio, url, prefix, default_str_bound, out_lum, out_policy } => {
