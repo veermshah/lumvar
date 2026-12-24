@@ -1,3 +1,5 @@
+<a href="https://lumvar.veermickey.com"><img src="docs/media/header.png" alt="Lumvar: a programming language that checks AI agents before they run." width="100%"></a>
+
 # Lumvar
 
 [![CI](https://github.com/veermshah/lumvar/actions/workflows/ci.yml/badge.svg)](https://github.com/veermshah/lumvar/actions/workflows/ci.yml)
