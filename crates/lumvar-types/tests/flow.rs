@@ -503,3 +503,63 @@ fn approve_gate_requires_trusted_prompt_and_pc() {
         "L0405",
     );
 }
+
+#[test]
+fn per_field_schema_labels_are_monotonic() {
+    // Trusted container with tainted field: `email.id` stays trusted, `email.body` is untrusted+secret.
+    let rep = report(
+        r#"
+schema Email { id: str<=32, body: str<=512 @untrusted @secret }
+tool fetch_email() -> Email @trusted
+@privileged tool archive_email(id: str<=32) -> str<=16
+fn main() {
+  let e = fetch_email()
+  let r = archive_email(e.id)
+}
+"#,
+    );
+    let main = rep.fns.iter().find(|f| f.name == "main").unwrap();
+    assert!(main.sinks.iter().all(|s| s.ok));
+
+    // Passing `e.body` to @privileged fails with L0400.
+    err(
+        r#"
+schema Email { id: str<=32, body: str<=512 @untrusted @secret }
+tool fetch_email() -> Email @trusted
+@privileged tool archive_email(id: str<=512) -> str<=16
+fn main() {
+  let e = fetch_email()
+  let r = archive_email(e.body)
+}
+"#,
+        "L0400",
+    );
+
+    // Passing `e.body` to @egress fails with L0402.
+    err(
+        r#"
+schema Email { id: str<=32, body: str<=512 @untrusted @secret }
+tool fetch_email() -> Email @trusted
+@egress tool publish(text: str<=512) -> str<=16
+fn main() {
+  let e = fetch_email()
+  let r = publish(e.body)
+}
+"#,
+        "L0402",
+    );
+
+    // Monotonicity: `@trusted` field on an untrusted record cannot launder the container.
+    err(
+        r#"
+schema Email { id: str<=32 @trusted, body: str<=512 }
+tool fetch_untrusted_email() -> Email
+@privileged tool archive_email(id: str<=32) -> str<=16
+fn main() {
+  let e = fetch_untrusted_email()
+  let r = archive_email(e.id)
+}
+"#,
+        "L0400",
+    );
+}

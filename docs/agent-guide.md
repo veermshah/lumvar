@@ -218,7 +218,7 @@ fn main() {
 }
 ```
 
-Tools can also declare structured return types (`schema`, `[T; <=N]`, `int`, `float`, `bool`, `()`): command tools return JSON on stdout, which is validated fail-closed against the declared schema.
+Tools can also declare structured return types (`schema`, `[T; <=N]`, `int`, `float`, `bool`, `()`): command tools return JSON on stdout, which is validated fail-closed against the declared schema. Schema fields support monotonic per-field labels (e.g., `body: str<=512 @untrusted @secret`): joining a field label can tighten taint on a trusted record, never loosen an untrusted container.
 
 ## Builtins
 

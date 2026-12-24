@@ -467,6 +467,8 @@ struct An<'a> {
     ck: &'a Checked,
     tools: HashMap<String, ToolFlow>,
     egress_models: HashMap<String, &'static str>,
+    /// Per-field labels declared on schemas: (schema_name, field_name) -> Label.
+    schema_fields: HashMap<(String, String), Label>,
     diags: Vec<Diagnostic>,
     reported: HashSet<(&'static str, Span)>,
     frames: Vec<Frame>,
@@ -772,11 +774,32 @@ pub fn analyze_with(
             egress_models.insert(mname.clone(), origin);
         }
     }
+    let mut schema_fields = HashMap::new();
+    for it in &prog.items {
+        if let Item::Schema(s) = it {
+            for (fname, fty) in &s.fields {
+                let u = has(fty, "untrusted");
+                let sec = has(fty, "secret");
+                if u || sec {
+                    let fl = Label {
+                        untrusted: u,
+                        secret: sec,
+                        u_src: u.then_some(fname.span),
+                        s_src: sec.then_some(fname.span),
+                        u_path: None,
+                        s_path: None,
+                    };
+                    schema_fields.insert((s.name.name.clone(), fname.name.clone()), fl);
+                }
+            }
+        }
+    }
     let mut an = An {
         prog,
         ck,
         tools,
         egress_models,
+        schema_fields,
         diags: vec![],
         reported: HashSet::new(),
         frames: vec![],
@@ -1264,7 +1287,22 @@ impl<'a> An<'a> {
                 let l = self.eval(st, a).label().join(self.eval(st, b).label());
                 FVal::data(l)
             }
-            ExprKind::Unary(_, x) | ExprKind::Field(x, _) => FVal::data(self.eval(st, x).label()),
+            ExprKind::Unary(_, x) => FVal::data(self.eval(st, x).label()),
+            ExprKind::Field(x, field) => {
+                let base = self.eval(st, x).label();
+                let joined = match self.ck.ty(x) {
+                    Ty::Record(sname) => match self.schema_fields.get(&(sname.clone(), field.name.clone())).copied() {
+                        Some(fl) => {
+                            let next = base.join(fl);
+                            let msg = format!("field `{sname}.{}` is {}", field.name, fl.describe());
+                            self.step_dims(next, !base.untrusted, !base.secret, field.span, &msg)
+                        }
+                        None => base,
+                    },
+                    _ => base,
+                };
+                FVal::data(joined)
+            }
             ExprKind::Index(a, b) => {
                 let l = self.eval(st, a).label().join(self.eval(st, b).label());
                 FVal::data(l)
