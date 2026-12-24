@@ -1,0 +1,8 @@
+# flyctl launch added from .gitignore
+target
+**/node_modules
+**/site/dist
+**/site/.astro
+**/.DS_Store
+fly.toml
+.git

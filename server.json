@@ -7,7 +7,7 @@
     "url": "https://github.com/veermshah/lumvar",
     "source": "github"
   },
-  "version": "0.4.0",
+  "version": "0.4.1",
   "packages": [
     {
       "registryType": "npm",
@@ -38,6 +38,12 @@
       "transport": {
         "type": "stdio"
       }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.lumvar.veermickey.com/mcp"
     }
   ]
 }
