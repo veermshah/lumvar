@@ -237,6 +237,7 @@ Tools can also declare structured return types (`schema`, `[T; <=N]`, `int`, `fl
 - `lumvar run FILE --fixtures tests.json --adversarial` runs deterministically with scripted tool/gen responses (`{"tools": {...}, "gens": [...]}`) and appends a prompt-injection test payload to every untrusted string tool output.
 - `lumvar run FILE --engine anthropic --stats` runs on Claude (`ANTHROPIC_API_KEY`).
 - `lumvar run FILE --engine openai --stats` runs on OpenAI (`OPENAI_API_KEY`).
+- `lumvar run FILE --engine gemini --stats` runs on Google Gemini (`GEMINI_API_KEY`).
 - `lumvar run FILE --engine http --endpoint http://localhost:8000 --dialect vllm` for self-hosted servers (`sglang`, `vllm`, `llamacpp`, `openai-chat`, `anthropic`). `LUMVAR_API_KEY` or `OPENAI_API_KEY` is sent as a bearer token. See `docs/providers.md`.
 - `--tool search='python search.py'` binds a tool to a command: arguments arrive as a JSON object on stdin (`LUMVAR_ARG_<NAME>` env vars only with `--tool-env-args`); stdout is the result. Each call is killed after `--tool-timeout` seconds (default 60).
 - `--arg doc=@notes.txt` passes entry arguments (from a file with `@`).

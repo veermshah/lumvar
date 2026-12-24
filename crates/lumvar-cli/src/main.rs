@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use lumvar_plan::{human_bytes, plan_fn, plan_program};
-use lumvar_runtime::{http_engine_with, sim_engine, Dialect, Engine, HttpOptions, Interp, ToolImpl, Value, ANTHROPIC_ENDPOINT};
+use lumvar_runtime::{http_engine_with, sim_engine, Dialect, Engine, HttpOptions, Interp, ToolImpl, Value, ANTHROPIC_ENDPOINT, GEMINI_ENDPOINT};
 use lumvar_syntax::codes::{lookup, CODES};
 use lumvar_syntax::diag::render_all;
 use lumvar_syntax::Source;
@@ -45,6 +45,9 @@ enum EngineKind {
     /// OpenAI Chat Completions API (same as --engine http --dialect openai-chat,
     /// with https://api.openai.com as the default endpoint).
     Openai,
+    /// Google Gemini API (same as --engine http --dialect gemini,
+    /// with https://generativelanguage.googleapis.com as the default endpoint).
+    Gemini,
 }
 
 /// Output format for `check` and `audit`.
@@ -557,11 +560,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         &mut sim
                     }
                 }
-                EngineKind::Http | EngineKind::Anthropic | EngineKind::Openai => {
+                EngineKind::Http | EngineKind::Anthropic | EngineKind::Openai | EngineKind::Gemini => {
                     let d = match engine {
                         EngineKind::Anthropic => Dialect::Anthropic,
                         EngineKind::Openai => Dialect::OpenAiChat,
-                        _ => Dialect::parse(&dialect).ok_or(format!("unknown dialect `{dialect}` (expected sglang, vllm, llamacpp, openai, openai-chat or anthropic)"))?,
+                        EngineKind::Gemini => Dialect::Gemini,
+                        _ => Dialect::parse(&dialect).ok_or(format!("unknown dialect `{dialect}` (expected sglang, vllm, llamacpp, openai, openai-chat, anthropic or gemini)"))?,
                     };
                     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
                     let (key, endpoint) = match engine {
@@ -573,9 +577,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                             let key = env("OPENAI_API_KEY").or_else(|| env("LUMVAR_API_KEY")).ok_or("set OPENAI_API_KEY to use the OpenAI API")?;
                             (Some(key), endpoint.unwrap_or_else(|| "https://api.openai.com".to_string()))
                         }
+                        EngineKind::Gemini => {
+                            let key = env("GEMINI_API_KEY").or_else(|| env("LUMVAR_API_KEY")).ok_or("set GEMINI_API_KEY to use the Gemini API")?;
+                            (Some(key), endpoint.unwrap_or_else(|| GEMINI_ENDPOINT.to_string()))
+                        }
                         _ if d == Dialect::Anthropic => {
                             let key = env("ANTHROPIC_API_KEY").or_else(|| env("LUMVAR_API_KEY")).ok_or("set ANTHROPIC_API_KEY to use the Anthropic API")?;
                             (Some(key), endpoint.unwrap_or_else(|| ANTHROPIC_ENDPOINT.to_string()))
+                        }
+                        _ if d == Dialect::Gemini => {
+                            let key = env("GEMINI_API_KEY").or_else(|| env("LUMVAR_API_KEY")).ok_or("set GEMINI_API_KEY to use the Gemini API")?;
+                            (Some(key), endpoint.unwrap_or_else(|| GEMINI_ENDPOINT.to_string()))
                         }
                         _ => (env("LUMVAR_API_KEY").or_else(|| env("OPENAI_API_KEY")), endpoint.unwrap_or_else(|| "http://localhost:8080".to_string())),
                     };

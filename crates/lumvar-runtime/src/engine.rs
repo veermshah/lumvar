@@ -329,6 +329,8 @@ pub enum Dialect {
     OpenAiChat,
     /// Anthropic Messages API (`/v1/messages`).
     Anthropic,
+    /// Google Gemini API (`/v1beta/models/{model}:generateContent`).
+    Gemini,
 }
 
 impl Dialect {
@@ -340,6 +342,7 @@ impl Dialect {
             "openai" => Dialect::OpenAi,
             "openai-chat" | "chat" => Dialect::OpenAiChat,
             "anthropic" => Dialect::Anthropic,
+            "gemini" => Dialect::Gemini,
             _ => return None,
         })
     }
@@ -349,6 +352,8 @@ impl Dialect {
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 /// Default base URL for `--engine anthropic`.
 pub const ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com";
+/// Default base URL for `--engine gemini`.
+pub const GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com";
 
 /// Request tuning shared by every HTTP dialect.
 #[derive(Clone, Debug)]
@@ -460,7 +465,7 @@ impl HttpBackend {
                 Dialect::Sglang => body["json_schema"] = json!(s.to_string()),
                 Dialect::Vllm => body["guided_json"] = s,
                 Dialect::LlamaCpp => body["json_schema"] = s,
-                Dialect::OpenAi | Dialect::OpenAiChat | Dialect::Anthropic => body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "lumvar", "schema": s, "strict": true}}),
+                Dialect::OpenAi | Dialect::OpenAiChat | Dialect::Anthropic | Dialect::Gemini => body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "lumvar", "schema": s, "strict": true}}),
             }
         }
         body
@@ -526,6 +531,34 @@ impl HttpBackend {
         body
     }
 
+    /// Body for the Google Gemini `generateContent` API.
+    pub fn gemini_body(&self, prompt: &Prompt, req: &GenRequest) -> Json {
+        let mut gen_cfg = serde_json::Map::new();
+        gen_cfg.insert("maxOutputTokens".into(), json!(self.provider_max(req)));
+        if let Some(t) = self.opts.temperature {
+            gen_cfg.insert("temperature".into(), json!(t));
+        }
+        if let Some(s) = req.stop.as_ref().filter(|s| !s.trim().is_empty() && matches!(req.constraint, GenConstraint::None)) {
+            gen_cfg.insert("stopSequences".into(), json!([s]));
+        }
+        if let Some((mut schema, _)) = structured_schema(&req.constraint) {
+            strip_keys(&mut schema, &["additionalProperties", "maxItems", "minItems", "maxLength", "minLength"]);
+            gen_cfg.insert("responseMimeType".into(), json!("application/json"));
+            gen_cfg.insert("responseSchema".into(), schema);
+        }
+        match (prompt.system(), prompt.rest()) {
+            (Some(sys), rest) if !rest.trim().is_empty() => json!({
+                "systemInstruction": { "parts": [{ "text": sys }] },
+                "contents": [{ "role": "user", "parts": [{ "text": rest }] }],
+                "generationConfig": Json::Object(gen_cfg),
+            }),
+            _ => json!({
+                "contents": [{ "role": "user", "parts": [{ "text": prompt.text }] }],
+                "generationConfig": Json::Object(gen_cfg),
+            }),
+        }
+    }
+
     /// Output-token limit sent to the provider: the gen's `max`, plus the
     /// reasoning headroom, plus room for the `{"value": ...}` wrapper.
     fn provider_max(&self, req: &GenRequest) -> u64 {
@@ -562,6 +595,12 @@ impl HttpBackend {
                 let body = self.anthropic_body(model, prompt, req);
                 let v = self.post("/v1/messages", &body)?;
                 self.normalize_anthropic(&v, req)
+            }
+            Dialect::Gemini => {
+                let body = self.gemini_body(prompt, req);
+                let path = format!("/v1beta/models/{}:generateContent", self.model(model));
+                let v = self.post(&path, &body)?;
+                self.normalize_gemini(&v, req)
             }
             _ => {
                 let body = self.request_body(model, prompt.text, req);
@@ -611,6 +650,47 @@ impl HttpBackend {
         Ok(json!({"choices": [{"text": text}], "usage": usage}))
     }
 
+    pub fn normalize_gemini(&mut self, v: &Json, req: &GenRequest) -> Result<Json, String> {
+        let cand = v.get("candidates").and_then(|c| c.get(0)).ok_or("response has no candidates[0]")?;
+        let finish = cand["finishReason"].as_str().unwrap_or("");
+        if matches!(finish, "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST") {
+            return Err(format!("model refused the request (finishReason: {finish})"));
+        }
+        let parts = cand["content"]["parts"].as_array().ok_or("response has no candidates[0].content.parts")?;
+        let mut text = String::new();
+        let mut thought = false;
+        for p in parts {
+            if p["thought"].as_bool() == Some(true) {
+                thought = true;
+                continue;
+            }
+            if let Some(t) = p["text"].as_str() {
+                text.push_str(t);
+            }
+        }
+        let u = &v["usageMetadata"];
+        let prompt_tok = u["promptTokenCount"].as_u64().unwrap_or(0);
+        let cached = u["cachedContentTokenCount"].as_u64().unwrap_or(0);
+        let out_tok = u["candidatesTokenCount"].as_u64();
+        let mut usage = json!({
+            "prompt_tokens": prompt_tok,
+            "prompt_tokens_details": { "cached_tokens": cached },
+        });
+        match out_tok {
+            Some(o) if thought || is_wrapped(&req.constraint) => self.completion_tokens += o,
+            Some(o) => {
+                if o > req.max_tokens {
+                    return Err(format!("model wrote {o} tokens, more than the gen budget of {}", req.max_tokens));
+                }
+                usage["completion_tokens"] = json!(o);
+            }
+            None => {}
+        }
+        let text = unwrap_structured(&truncate_at_stop(&text, req), &req.constraint);
+        check_choice(&text, &req.constraint)?;
+        Ok(json!({"choices": [{"text": text}], "usage": usage}))
+    }
+
     /// POST with retries: 408, 409, 429 and 5xx responses and connection errors
     /// are retried up to `max_retries` times (and within `deadline`) with
     /// exponential backoff and jitter, honouring `retry-after` /
@@ -629,6 +709,11 @@ impl HttpBackend {
                     r = r.header("anthropic-version", ANTHROPIC_VERSION);
                     if let Some(k) = &self.api_key {
                         r = r.header("x-api-key", k);
+                    }
+                }
+                Dialect::Gemini => {
+                    if let Some(k) = &self.api_key {
+                        r = r.header("x-goog-api-key", k);
                     }
                 }
                 _ => {
@@ -855,4 +940,45 @@ impl Backend for FixtureBackend {
 
 pub fn fixture_engine(responses: Vec<String>) -> StoreEngine<FixtureBackend> {
     StoreEngine::new(FixtureBackend::new(responses))
+}
+
+#[cfg(all(test, feature = "http"))]
+mod gemini_tests {
+    use super::*;
+
+    #[test]
+    fn gemini_body_handles_system_prefix_and_strips_unsupported_schema_keys() {
+        let b = HttpBackend::new(GEMINI_ENDPOINT, Dialect::Gemini, Some("k".into()), None);
+        let p = Prompt { text: "SYS\nHello", prefix_len: 3 };
+        let req = GenRequest {
+            max_tokens: 64,
+            stop: None,
+            constraint: GenConstraint::Json(JsonShape::Object(vec![("name".into(), JsonShape::Str(Some(32)))])),
+        };
+        let body = b.gemini_body(&p, &req);
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "SYS");
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "\nHello");
+        assert_eq!(body["generationConfig"]["responseMimeType"], "application/json");
+        assert!(body["generationConfig"]["responseSchema"].get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn normalize_gemini_extracts_text_usage_and_refuses_safety() {
+        let mut b = HttpBackend::new(GEMINI_ENDPOINT, Dialect::Gemini, None, None);
+        let req = GenRequest { max_tokens: 32, stop: None, constraint: GenConstraint::Choice(vec!["yes".into(), "no".into()]) };
+        let ok_resp = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "thought": true, "text": "thinking..." }, { "text": "{\"value\":\"yes\"}" }] }
+            }],
+            "usageMetadata": { "promptTokenCount": 100, "cachedContentTokenCount": 40, "candidatesTokenCount": 12 }
+        });
+        let norm = b.normalize_gemini(&ok_resp, &req).unwrap();
+        assert_eq!(enforce_choice(norm["choices"][0]["text"].as_str().unwrap(), &["yes".into(), "no".into()]).unwrap(), "yes");
+        assert_eq!(norm["usage"]["prompt_tokens"], 100);
+        assert_eq!(norm["usage"]["prompt_tokens_details"]["cached_tokens"], 40);
+
+        let blocked = json!({ "candidates": [{ "finishReason": "SAFETY" }] });
+        assert!(b.normalize_gemini(&blocked, &req).unwrap_err().contains("SAFETY"));
+    }
 }

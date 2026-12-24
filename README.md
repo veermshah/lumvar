@@ -143,6 +143,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/veermshah/lumvar/releas
 ```sh
 ANTHROPIC_API_KEY=... lumvar run triage.lum --engine anthropic --stats
 OPENAI_API_KEY=...    lumvar run triage.lum --engine openai --stats
+GEMINI_API_KEY=...    lumvar run triage.lum --engine gemini --stats
 ```
 
 Self-hosted SGLang, vLLM, and llama.cpp servers are also supported via `--engine http --dialect sglang|vllm|llamacpp --endpoint URL`. Setup, retries, prompt caching, and `--stats` details: [docs/providers.md](docs/providers.md).

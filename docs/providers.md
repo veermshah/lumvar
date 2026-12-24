@@ -10,6 +10,7 @@ the program. What changes is where `gen` gets its text and which numbers
 |---|---|---|---|
 | Anthropic (Claude) | `--engine anthropic` | `https://api.anthropic.com/v1/messages` | `ANTHROPIC_API_KEY` |
 | OpenAI and OpenAI-compatible chat APIs | `--engine openai` (or `--engine http --dialect openai-chat --endpoint URL`) | `{endpoint}/v1/chat/completions` | `OPENAI_API_KEY` (or `LUMVAR_API_KEY`) |
+| Google Gemini | `--engine gemini` (or `--engine http --dialect gemini`) | `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent` | `GEMINI_API_KEY` (or `LUMVAR_API_KEY`) |
 | SGLang | `--engine http --dialect sglang --endpoint http://localhost:30000` | `{endpoint}/v1/completions` | optional |
 | vLLM | `--engine http --dialect vllm --endpoint http://localhost:8000` | `{endpoint}/v1/completions` | optional |
 | llama.cpp server | `--engine http --dialect llamacpp --endpoint http://localhost:8080` | `{endpoint}/v1/completions` | optional |
