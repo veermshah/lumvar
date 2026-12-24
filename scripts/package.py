@@ -19,7 +19,7 @@ import argparse, base64, hashlib, io, json, os, pathlib, re, shutil, stat, sys, 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HOMEPAGE = "https://lumvar.veermickey.com"
 REPO = "https://github.com/veermshah/lumvar"
-DESCRIPTION = "Lumvar: a language for LLM agents whose compiler proves prompt-injection safety and KV-cache budgets before anything runs."
+DESCRIPTION = "Lumvar: a compile-time safety layer for AI agents — prove prompt-injection safety and data-leak prevention before anything runs."
 KEYWORDS = ["lumvar", "llm", "agents", "prompt-injection", "ai-security", "compiler", "mcp", "kv-cache", "programming-language"]
 
 # Rust target -> (npm os, npm cpu, wheel platform tag or None to compute from glibc)
@@ -57,7 +57,7 @@ def glibc_tag(binary: bytes, arch: str) -> str:
 def write_npm(out: pathlib.Path, version: str, bins: dict):
     npm = out / "npm"
     shutil.rmtree(npm, ignore_errors=True)
-    licenses = [ROOT / "LICENSE", ROOT / "LICENSE-EXCEPTION.md"]
+    licenses = [ROOT / "LICENSE"]
     optional = {}
     for target, data in bins.items():
         os_, cpu, _ = TARGETS[target]
@@ -76,10 +76,10 @@ def write_npm(out: pathlib.Path, version: str, bins: dict):
             "description": f"The lumvar binary for {os_}-{cpu}. Install `lumvar` instead.",
             "homepage": HOMEPAGE,
             "repository": {"type": "git", "url": f"git+{REPO}.git"},
-            "license": "AGPL-3.0-or-later",
+            "license": "Apache-2.0",
             "os": [os_],
             "cpu": [cpu],
-            "files": ["bin/", "LICENSE", "LICENSE-EXCEPTION.md"],
+            "files": ["bin/", "LICENSE"],
             "preferUnplugged": True,
         }
         if os_ == "linux":
@@ -102,10 +102,10 @@ def write_npm(out: pathlib.Path, version: str, bins: dict):
         "homepage": HOMEPAGE,
         "repository": {"type": "git", "url": f"git+{REPO}.git"},
         "bugs": {"url": f"{REPO}/issues"},
-        "license": "AGPL-3.0-or-later",
+        "license": "Apache-2.0",
         "author": "Veer Shah",
         "bin": {"lumvar": "bin/lumvar.js"},
-        "files": ["bin/", "README.md", "LICENSE", "LICENSE-EXCEPTION.md"],
+        "files": ["bin/", "README.md", "LICENSE"],
         "engines": {"node": ">=18"},
         "optionalDependencies": dict(sorted(optional.items())),
     }
@@ -135,9 +135,8 @@ def write_wheel(out: pathlib.Path, version: str, target: str, binary: bytes):
         f"Summary: {DESCRIPTION}",
         f"Home-page: {HOMEPAGE}",
         "Author: Veer Shah",
-        "License-Expression: AGPL-3.0-or-later",
+        "License-Expression: Apache-2.0",
         "License-File: LICENSE",
-        "License-File: LICENSE-EXCEPTION.md",
         f"Project-URL: Homepage, {HOMEPAGE}",
         f"Project-URL: Documentation, {HOMEPAGE}/agents/",
         f"Project-URL: Source, {REPO}",
@@ -147,7 +146,7 @@ def write_wheel(out: pathlib.Path, version: str, target: str, binary: bytes):
         "Classifier: Topic :: Software Development :: Compilers",
         "Classifier: Topic :: Security",
         "Classifier: Programming Language :: Rust",
-        "Classifier: License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+        "Classifier: License :: OSI Approved :: Apache Software License",
         "Requires-Python: >=3.8",
         "Description-Content-Type: text/markdown",
         "",
@@ -157,7 +156,6 @@ def write_wheel(out: pathlib.Path, version: str, target: str, binary: bytes):
     files.append((f"{di}/METADATA", metadata.encode(), False))
     files.append((f"{di}/WHEEL", f"Wheel-Version: 1.0\nGenerator: lumvar-package\nRoot-Is-Purelib: false\nTag: py3-none-{tag}\n".encode(), False))
     files.append((f"{di}/licenses/LICENSE", (ROOT / "LICENSE").read_bytes(), False))
-    files.append((f"{di}/licenses/LICENSE-EXCEPTION.md", (ROOT / "LICENSE-EXCEPTION.md").read_bytes(), False))
     record = "".join(f"{p},{record_hash(b)},{len(b)}\n" for p, b, _ in files) + f"{di}/RECORD,,\n"
     files.append((f"{di}/RECORD", record.encode(), False))
     path = out / "pypi" / f"lumvar-{version}-py3-none-{tag}.whl"

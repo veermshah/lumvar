@@ -3,7 +3,7 @@
 # Lumvar
 
 [![CI](https://github.com/veermshah/lumvar/actions/workflows/ci.yml/badge.svg)](https://github.com/veermshah/lumvar/actions/workflows/ci.yml)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/veermshah/veer-site?label=release)](https://github.com/veermshah/veer-site/releases)
 
 **A compile-time safety layer for AI agents: if a prompt injection can trick your agent into calling a sensitive tool or leaking private data, it won't compile.**
@@ -203,15 +203,6 @@ See [RELEASING.md](RELEASING.md) for cutting releases and publishing to npm and 
 
 ## License
 
-Lumvar is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE), with the [Lumvar Program and Output Exception](LICENSE-EXCEPTION.md).
+Lumvar is licensed under the [Apache License, Version 2.0](LICENSE).
 
-- **Your programs are yours.** Code you write in Lumvar, and everything Lumvar outputs (diagnostics, plans, audit certificates, files from `lumvar init`), can be used and sold under any license you choose.
-- **Lumvar itself stays open.** If you modify Lumvar or build a product on top of it, including a hosted service, you must publish that work's source under the AGPL too.
-
-### Commercial licensing
-
-Commercial licenses for using or embedding Lumvar without the AGPL's obligations are available from Veer Shah. Contact: [veermickey@gmail.com](mailto:veermickey@gmail.com).
-
-Contributions are accepted under the contributor license agreement in [CONTRIBUTING.md](CONTRIBUTING.md).
-
-The license texts are templates and not legal advice.
+Your programs, audit certificates, policies, and all outputs produced by Lumvar are yours under any license you choose. Contributions are accepted under the terms in [CONTRIBUTING.md](CONTRIBUTING.md).
