@@ -16,6 +16,10 @@ npx lumvar init        # or: uvx lumvar init
 
 📖 Docs and playground: **https://lumvar.veermickey.com**
 
+[![Red ink spreads from an email through printed code until a slab of glass stops it and the compiler prints error L0400](docs/media/film-preview.webp)](https://www.veermshah.com/projects/lumvar/#film)
+
+[Watch the film with sound](https://www.veermshah.com/projects/lumvar/#film) (0:43).
+
 ---
 
 ## See it catch a prompt injection before it runs
