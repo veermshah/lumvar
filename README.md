@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/veermshah/lumvar/actions/workflows/ci.yml/badge.svg)](https://github.com/veermshah/lumvar/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/veermshah/veer-site?label=release)](https://github.com/veermshah/veer-site/releases)
+[![Release](https://img.shields.io/github/v/release/veermshah/lumvar?label=release)](https://github.com/veermshah/lumvar/releases)
 
 **A compile-time safety layer for AI agents: if a prompt injection can trick your agent into calling a sensitive tool or leaking private data, it won't compile.**
 
@@ -132,7 +132,7 @@ claude plugin install lumvar@lumvar
 ```sh
 npm i -g lumvar                 # prebuilt binary via npm
 pip install lumvar              # or: uv tool install lumvar
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/veermshah/veer-site/releases/latest/download/lumvar-cli-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/veermshah/lumvar/releases/latest/download/lumvar-cli-installer.sh | sh
 ```
 
 ## Run on your models

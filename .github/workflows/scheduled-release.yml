@@ -1,6 +1,6 @@
 # Cuts a patch release every Monday if anything changed since the last tag.
 # Pushing the tag (with GH_RELEASES_TOKEN, so it triggers other workflows)
-# starts release.yml, which builds and publishes to veermshah/veer-site.
+# starts release.yml, which builds and publishes to veermshah/lumvar.
 name: Scheduled release
 on:
   schedule:

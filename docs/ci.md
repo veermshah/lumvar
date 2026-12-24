@@ -44,7 +44,7 @@ have `--format`, `--baseline` or the certificate. With an older `version` (or
 What it does:
 
 1. Installs `lumvar` from the public releases at
-   [veermshah/veer-site](https://github.com/veermshah/veer-site/releases) with the
+   [veermshah/lumvar](https://github.com/veermshah/lumvar/releases) with the
    release's shell installer (`lumvar-cli-installer.sh`).
 2. Runs `lumvar audit --format sarif` on `paths` and uploads the result with
    `github/codeql-action/upload-sarif@v3`. Information-flow findings (L0400 to
@@ -85,7 +85,7 @@ The CLI is enough for any CI system:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/veermshah/veer-site/releases/latest/download/lumvar-cli-installer.sh | sh
+  https://github.com/veermshah/lumvar/releases/latest/download/lumvar-cli-installer.sh | sh
 lumvar check agents                                # compile, plan, prove budgets
 lumvar audit agents --format sarif > lumvar.sarif  # for any SARIF viewer
 lumvar audit agents --format json > audit.json     # includes the certificate

@@ -1,13 +1,13 @@
 # Releasing Lumvar
 
-Push a version tag; the release workflow builds macOS (arm64, x64), Windows (x64, MSI), and Linux (x64, arm64) binaries and publishes them, with shell and PowerShell installers, to the public [veer-site releases](https://github.com/veermshah/veer-site/releases):
+Push a version tag; the release workflow builds macOS (arm64, x64), Windows (x64, MSI), and Linux (x64, arm64) binaries and publishes them, with shell and PowerShell installers, to [GitHub Releases](https://github.com/veermshah/lumvar/releases):
 
 ```sh
-# bump `version` in Cargo.toml, then
-git tag v0.3.2 && git push origin v0.3.2
+# bump `version` in Cargo.toml, server.json, and plugin manifests, then
+git tag v0.4.1 && git push origin v0.4.1
 ```
 
-Requires the `GH_RELEASES_TOKEN` repository secret (a token with `repo` access to `veermshah/veer-site`). Or run the *Scheduled release* workflow by hand with a `bump` of patch, minor or major: it bumps `Cargo.toml`, tags and pushes for you.
+Releases use the built-in `GITHUB_TOKEN`. Or run the *Scheduled release* workflow by hand with a `bump` of patch, minor or major: it bumps versions, tags and pushes for you (needs `GH_RELEASES_TOKEN` so the tag push triggers `release.yml`).
 
 ## Publishing to npm and PyPI
 

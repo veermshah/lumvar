@@ -1,6 +1,6 @@
 # Publishes a release's binaries to npm (`lumvar` + one package per platform)
 # and PyPI (`lumvar` wheels). Runs after the Release workflow succeeds for a tag,
-# or by hand for any version that already has a release on veermshah/veer-site.
+# or by hand for any version that already has a release on veermshah/lumvar.
 #
 # Credentials (add at least one way per registry; see README "Publishing"):
 #   npm:  repository secret NPM_TOKEN (granular token, read and write), or npm trusted
@@ -51,7 +51,7 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           mkdir assets
-          gh release download "v$VERSION" --repo veermshah/veer-site --dir assets --pattern 'lumvar-cli-*.tar.xz' --pattern 'lumvar-cli-*.zip'
+          gh release download "v$VERSION" --repo veermshah/lumvar --dir assets --pattern 'lumvar-cli-*.tar.xz' --pattern 'lumvar-cli-*.zip'
           ls -la assets
       - name: Build npm packages and wheels
         run: python3 scripts/package.py --version "${{ steps.v.outputs.version }}" --assets assets --out dist

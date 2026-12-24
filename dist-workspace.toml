@@ -17,10 +17,7 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
-# Publish releases to the public website repo (this repo is private).
-# Requires the GH_RELEASES_TOKEN secret: a token with `repo` access to veermshah/veer-site.
-github-releases-repo = "veermshah/veer-site"
-# Don't upload this private repo's source to the public release.
+# Keep source tarballs out of the release archives.
 source-tarball = false
 
 # macOS 14 runner images are retired (Nov 2026); build Apple Silicon on macOS 15.
