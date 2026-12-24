@@ -2,7 +2,7 @@
 //! can check, audit, plan and run Lumvar without parsing terminal output.
 //! Messages are newline-delimited JSON-RPC 2.0. Nothing else may be written to stdout.
 
-use crate::core::{audit_json, check_json, plan_json, run_sim_json, GUIDE};
+use crate::core::{audit_json, check_json, plan_json, run_sim_json_with, FixtureSet, GUIDE};
 use crate::policy::{load_policy, PolicyArgs};
 use lumvar_syntax::codes::{lookup, CODES};
 use lumvar_syntax::Source;
@@ -53,7 +53,9 @@ fn tools() -> Value {
             "description": "Run a program on the deterministic `sim` engine (placeholder text, exact memory accounting, no network). Returns printed output, tool calls, and measured vs planned memory and tokens.",
             "inputSchema": source_schema(json!({
                 "entry": {"type": "string", "description": "Function to run (default main)."},
-                "args": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Entry arguments by name, as strings."}
+                "args": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Entry arguments by name, as strings."},
+                "fixtures": {"type": "object", "description": "Optional scripted tool outputs (`tools`) and `gen` responses (`gens`)."},
+                "adversarial": {"type": "boolean", "description": "Append a prompt-injection test payload to every untrusted string tool output."}
             })),
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },
@@ -129,7 +131,15 @@ pub fn call_tool(name: &str, args: &Value) -> Value {
                         .and_then(|v| v.as_object())
                         .map(|m| m.iter().map(|(k, v)| format!("{k}={}", v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()))).collect())
                         .unwrap_or_default();
-                    json_result(run_sim_json(&src, entry.unwrap_or("main"), &run_args, &pol))
+                    let fixtures = match args.get("fixtures") {
+                        Some(f) => match FixtureSet::from_json(f) {
+                            Ok(fs) => Some(fs),
+                            Err(e) => return text_result(e, true),
+                        },
+                        None => None,
+                    };
+                    let adversarial = args.get("adversarial").and_then(|v| v.as_bool()).unwrap_or(false);
+                    json_result(run_sim_json_with(&src, entry.unwrap_or("main"), &run_args, &pol, fixtures.as_ref(), adversarial))
                 }
             }
         }

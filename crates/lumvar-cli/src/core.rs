@@ -402,8 +402,86 @@ pub fn plan_json(src: &Source, entry: Option<&str>, pol: &PolicyInfo) -> Json {
     json!({"file": src.name, "ok": ok, "plans": plans, "rendered": plans.iter().map(|p| p.render()).collect::<Vec<_>>().join("\n"), "diagnostics": diags_json(&diags, src)})
 }
 
+/// Deterministic fixture set for `--fixtures` and MCP `lumvar_run`.
+#[derive(Clone, Debug, Default)]
+pub struct FixtureSet {
+    pub tools: std::collections::HashMap<String, Json>,
+    pub gens: Vec<String>,
+}
+
+impl FixtureSet {
+    pub fn from_json(v: &Json) -> Result<Self, String> {
+        let obj = v.as_object().ok_or("fixtures must be a JSON object with optional `tools` and `gens` fields")?;
+        let mut tools = std::collections::HashMap::new();
+        if let Some(t) = obj.get("tools") {
+            let map = t.as_object().ok_or("fixtures `tools` must be a JSON object")?;
+            for (k, val) in map {
+                tools.insert(k.clone(), val.clone());
+            }
+        }
+        let mut gens = Vec::new();
+        if let Some(g) = obj.get("gens") {
+            let arr = g.as_array().ok_or("fixtures `gens` must be a JSON array")?;
+            for item in arr {
+                let s = match item {
+                    Json::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                gens.push(s);
+            }
+        }
+        Ok(FixtureSet { tools, gens })
+    }
+}
+
+fn json_fixture_to_string(v: &Json) -> String {
+    match v {
+        Json::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Bind fixture tool outputs onto `it`. When a fixture entry is an array and the
+/// tool does not return a `Ty::List`, calls pop items in order and repeat the last.
+pub fn bind_fixtures(it: &mut Interp, ck: &lumvar_types::Checked, fixtures: &FixtureSet) {
+    for (name, val) in &fixtures.tools {
+        let Some(sig) = ck.tools.get(name) else { continue };
+        let is_list_ret = matches!(sig.ret, Ty::List(_, _));
+        if let Some(arr) = val.as_array().filter(|a| !is_list_ret && !a.is_empty()) {
+            let seq: Vec<String> = arr.iter().map(json_fixture_to_string).collect();
+            let mut idx = 0usize;
+            it.bind_tool(
+                name,
+                lumvar_runtime::ToolImpl::Handler(Box::new(move |_| {
+                    let s = seq[idx.min(seq.len() - 1)].clone();
+                    idx += 1;
+                    Ok(s)
+                })),
+            );
+        } else {
+            let s = json_fixture_to_string(val);
+            it.bind_tool(name, lumvar_runtime::ToolImpl::Handler(Box::new(move |_| Ok(s.clone()))));
+        }
+    }
+}
+
+/// Enable `--adversarial` injection payloads on every untrusted string tool.
+pub fn enable_adversarial(it: &mut Interp, ck: &lumvar_types::Checked, report: &lumvar_types::flow::FlowReport) {
+    for t in &report.tools {
+        if t.returns_untrusted.value && ck.tools.get(&t.name).is_some_and(|sig| matches!(sig.ret, Ty::Str(_))) {
+            it.adversarial_tools.insert(t.name.clone());
+        }
+    }
+}
+
 /// Run on the deterministic simulator without echoing `print` to stdout.
+#[allow(dead_code)]
 pub fn run_sim_json(src: &Source, entry: &str, args: &[String], pol: &PolicyInfo) -> Json {
+    run_sim_json_with(src, entry, args, pol, None, false)
+}
+
+/// Like [`run_sim_json`], with optional scripted fixtures and adversarial prompt-injection payloads.
+pub fn run_sim_json_with(src: &Source, entry: &str, args: &[String], pol: &PolicyInfo, fixtures: Option<&FixtureSet>, adversarial: bool) -> Json {
     let (prog, ck) = match lumvar_types::frontend_with(&src.text, &pol.opts) {
         Ok((p, c, _)) => (p, c),
         Err(d) => return check_failure(src, &d),
@@ -424,33 +502,43 @@ pub fn run_sim_json(src: &Source, entry: &str, args: &[String], pol: &PolicyInfo
         Err(e) => return json!({"file": src.name, "ok": false, "error": e}),
     };
     let mut sim = sim_engine();
-    let mut it = Interp::new(&prog, &ck, &mut sim);
+    let mut fix = lumvar_runtime::fixture_engine(fixtures.map(|f| f.gens.clone()).unwrap_or_default());
+    let eng: &mut dyn lumvar_runtime::Engine = if fixtures.is_some() { &mut fix } else { &mut sim };
+    let mut it = Interp::new(&prog, &ck, eng);
     let (flow_report, _) = lumvar_types::flow::analyze_with(&prog, &ck, &pol.opts);
+    if adversarial {
+        enable_adversarial(&mut it, &ck, &flow_report);
+    }
     it.set_flow_report(std::rc::Rc::new(flow_report));
     it.echo = false;
     // The MCP run tool is a simulation: unbound tools answer with placeholders.
     it.mock_tools = true;
+    if let Some(f) = fixtures {
+        bind_fixtures(&mut it, &ck, f);
+    }
     let result = it.run(entry, entry_args);
     let output = std::mem::take(&mut it.output);
     let tool_calls: Vec<Json> = it.tool_log.iter().map(|(t, a)| json!({"tool": t, "args": a})).collect();
     let stats = it.engine.stats();
+    let engine_name = stats.engine.clone();
     let planned = plan.as_ref().map(|p| json!({"peak_kv_bytes": p.peak_kv_bytes, "prefill_tokens": p.prefill_tokens, "decode_tokens": p.decode_tokens}));
     match result {
         Ok(v) => json!({
-            "file": src.name, "ok": true, "engine": "sim",
+            "file": src.name, "ok": true, "engine": engine_name,
+            "adversarial": adversarial,
             "output": output,
             "result": if matches!(v, Value::Unit) { Json::Null } else { Json::String(v.to_string()) },
             "tool_calls": tool_calls,
             "measured": {"peak_kv_bytes": stats.store.peak_kv_bytes, "prefill_tokens": stats.store.prefill_tokens, "decode_tokens": stats.store.decode_tokens, "reused_tokens": stats.store.reused_tokens, "gen_calls": stats.gen_calls},
             "planned": planned,
-            "note": "the sim engine produces deterministic placeholder text; tools without a binding return placeholders",
+            "note": if fixtures.is_some() { "scripted fixture engine (remaining gens fall back to sim)" } else { "the sim engine produces deterministic placeholder text; tools without a binding return placeholders" },
         }),
         Err(e) => {
             let at = e.span.map(|sp| {
                 let (l, c) = src.line_col(sp.start);
                 json!({"line": l + 1, "column": c + 1})
             });
-            json!({"file": src.name, "ok": false, "runtime_error": e.message, "at": at, "output": output})
+            json!({"file": src.name, "ok": false, "runtime_error": e.message, "at": at, "output": output, "adversarial": adversarial})
         }
     }
 }

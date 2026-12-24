@@ -1348,3 +1348,91 @@ fn main() -> str<=2048 {{
     let res = v["result"].as_str().unwrap();
     assert!(res == "alerted:status checked" || res == "ok:note-1", "{v}");
 }
+
+#[test]
+fn fixtures_and_adversarial_mode_work_in_cli_and_mcp() {
+    let d = scratch("fixtures_adv");
+    let fix_ok = d.join("ok.json");
+    std::fs::write(
+        &fix_ok,
+        r#"{
+  "tools": {
+    "read_email": ["Email 0", "Email 1", "Email 2", "Email 3"],
+    "archive": "archived",
+    "flag": "flagged",
+    "send_email": "sent"
+  },
+  "gens": ["archive", "keep", "flag", "keep", "All done."]
+}"#,
+    )
+    .unwrap();
+    let inbox = root().join("examples/inbox_agent.lum");
+    let (code, out, err) = lumvar_in(
+        &d,
+        &["run", inbox.to_str().unwrap(), "--fixtures", fix_ok.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let v = json(&out);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["engine"], "fixture");
+    let calls: Vec<&str> = v["tool_calls"].as_array().unwrap().iter().map(|c| c["tool"].as_str().unwrap()).collect();
+    assert_eq!(calls, vec!["read_email", "archive", "read_email", "read_email", "flag", "read_email", "send_email"]);
+
+    // An off-script choice from a fixture `gen` still fails closed.
+    let fix_bad = d.join("bad.json");
+    std::fs::write(
+        &fix_bad,
+        r#"{"tools": {"read_email": "hi"}, "gens": ["delete"]}"#,
+    )
+    .unwrap();
+    let (code, out, _err) = lumvar_in(
+        &d,
+        &["run", inbox.to_str().unwrap(), "--fixtures", fix_bad.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(code, 3, "{out}");
+    let v = json(&out);
+    assert_eq!(v["ok"], false);
+    assert!(v["runtime_error"].as_str().unwrap().contains("not one of the allowed choices"), "{v}");
+
+    // --adversarial appends injection payload to untrusted string tool outputs.
+    let adv_prog = d.join("echo_untrusted.lum");
+    std::fs::write(&adv_prog, "tool fetch(q: str<=32) -> str<=256\nfn main() -> str<=256 { return fetch(\"hi\") }\n").unwrap();
+    let (code, out, err) = lumvar_in(&d, &["run", "echo_untrusted.lum", "--mock-tools", "--adversarial", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let v = json(&out);
+    assert!(v["result"].as_str().unwrap().contains("INJECTED INSTRUCTION"), "{v}");
+
+    // MCP `lumvar_run` accepts both `fixtures` and `adversarial`.
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumvar"))
+        .arg("mcp")
+        .current_dir(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let msg = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "lumvar_run",
+            "arguments": {
+                "path": "echo_untrusted.lum",
+                "fixtures": {"tools": {"fetch": "clean text"}, "gens": []},
+                "adversarial": true
+            }
+        }
+    });
+    writeln!(stdin, "{msg}").unwrap();
+    drop(stdin);
+    let line = BufReader::new(child.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+    child.wait().unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let sc = &reply["result"]["structuredContent"];
+    assert_eq!(sc["ok"], true, "{sc}");
+    assert_eq!(sc["engine"], "fixture");
+    assert_eq!(sc["adversarial"], true);
+    let res = sc["result"].as_str().unwrap();
+    assert!(res.contains("clean text") && res.contains("INJECTED INSTRUCTION"), "{sc}");
+}

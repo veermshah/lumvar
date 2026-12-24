@@ -200,6 +200,12 @@ enum Cmd {
         /// (for simulated runs; never acts on real data).
         #[arg(long)]
         mock_tools: bool,
+        /// JSON fixture file with scripted `tools` outputs and `gens` responses for deterministic testing.
+        #[arg(long, value_name = "FILE")]
+        fixtures: Option<PathBuf>,
+        /// Append a prompt-injection test payload to every untrusted string tool output.
+        #[arg(long)]
+        adversarial: bool,
         /// Also pass tool arguments as LUMVAR_ARG_<NAME> environment variables
         /// (legacy; unsafe if the command interpolates them into a shell line).
         #[arg(long)]
@@ -457,7 +463,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, policy } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mcps, mock_tools, fixtures, adversarial, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, policy } => {
             let src = load(&file)?;
             let pol = load_policy(&file, &policy, Some(&entry))?;
             let (prog, ck) = match frontend_with(&src, &pol.opts) {
@@ -477,12 +483,26 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 Some(raw) => core::parse_args_json(&ck, &info.sig.params, raw)?,
                 None => core::parse_args(&info.sig.params, &args, true)?,
             };
+            let fixture_set = match &fixtures {
+                Some(p) => {
+                    let raw = std::fs::read_to_string(p).map_err(|e| format!("cannot read fixtures {}: {e}", p.display()))?;
+                    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("invalid fixtures JSON {}: {e}", p.display()))?;
+                    Some(core::FixtureSet::from_json(&v).map_err(|e| format!("{}: {e}", p.display()))?)
+                }
+                None => None,
+            };
             let mut sim;
+            let mut fix;
             let mut http;
             let eng: &mut dyn Engine = match engine {
                 EngineKind::Sim => {
-                    sim = sim_engine();
-                    &mut sim
+                    if let Some(fs) = &fixture_set {
+                        fix = lumvar_runtime::fixture_engine(fs.gens.clone());
+                        &mut fix
+                    } else {
+                        sim = sim_engine();
+                        &mut sim
+                    }
                 }
                 EngineKind::Http | EngineKind::Anthropic | EngineKind::Openai => {
                     let d = match engine {
@@ -527,9 +547,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             let mut it = Interp::new(&prog, &ck, eng);
             let (flow_report, _) = lumvar_types::flow::analyze_with(&prog, &ck, &pol.opts);
+            if adversarial {
+                core::enable_adversarial(&mut it, &ck, &flow_report);
+            }
             it.set_flow_report(std::rc::Rc::new(flow_report));
             it.echo = !(json || rpc);
             it.mock_tools = mock_tools;
+            if let Some(fs) = &fixture_set {
+                core::bind_fixtures(&mut it, &ck, fs);
+            }
             it.tool_env_args = tool_env_args;
             it.tool_timeout = (tool_timeout > 0).then(|| std::time::Duration::from_secs(tool_timeout));
             for t in tools {

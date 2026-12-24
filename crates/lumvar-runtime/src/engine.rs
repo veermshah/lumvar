@@ -825,3 +825,34 @@ pub fn http_engine(endpoint: &str, dialect: Dialect, api_key: Option<String>, mo
 pub fn http_engine_with(endpoint: &str, dialect: Dialect, api_key: Option<String>, model_override: Option<String>, opts: HttpOptions) -> StoreEngine<HttpBackend> {
     StoreEngine::new(HttpBackend::with_options(endpoint, dialect, api_key, model_override, opts))
 }
+
+// ---------------------------------------------------------------- Fixture
+
+/// Scripted backend for deterministic testing (`--fixtures`). Returns queued
+/// responses in order, then falls back to [`SimBackend`] once exhausted.
+pub struct FixtureBackend {
+    responses: std::collections::VecDeque<String>,
+    fallback: SimBackend,
+}
+
+impl FixtureBackend {
+    pub fn new(responses: Vec<String>) -> Self {
+        FixtureBackend { responses: responses.into(), fallback: SimBackend }
+    }
+}
+
+impl Backend for FixtureBackend {
+    fn name(&self) -> &'static str {
+        "fixture"
+    }
+    fn complete(&mut self, model: &str, prompt: &Prompt, req: &GenRequest) -> Result<(String, Option<u64>), String> {
+        match self.responses.pop_front() {
+            Some(out) => Ok((out, None)),
+            None => self.fallback.complete(model, prompt, req),
+        }
+    }
+}
+
+pub fn fixture_engine(responses: Vec<String>) -> StoreEngine<FixtureBackend> {
+    StoreEngine::new(FixtureBackend::new(responses))
+}

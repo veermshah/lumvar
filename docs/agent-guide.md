@@ -217,9 +217,16 @@ Tools can also declare structured return types (`schema`, `[T; <=N]`, `int`, `fl
 
 `print(x, ...)`, `len(s)`, `contains(s, sub)`, `to_str(x)` (`str<=24`), `trim(s)`, `endorse(x)`, `declassify(x)`. `x |> f(a)` means `f(x, a)`. Operators: `+ - * /`, `== != < <= > >=`, `&& || !`. `if cond { } else if { } else { }`.
 
+## Connecting to Python, TypeScript, and MCP
+
+- **Generate typed host clients:** `lumvar generate lumvar/ --lang python --out lumvar_client` (or `--lang ts`) emits typed schemas, `Tools` protocols with security comments, and sync/async wrappers backed by `lumvar run --rpc` (NDJSON over stdio). Host Python/TS functions handle tool calls directly — no shell scripts.
+- **Connect MCP servers:** `lumvar import-mcp --stdio "npx server" --out-lum tools.lum --out-policy lumvar.policy.toml` (or `--url https://...`) generates declarations and a conservative starter policy from MCP annotations. Bind live MCP tools with `lumvar run agent.lum --mcp "npx server"` (or `--mcp prefix=https://...`).
+- **Machine-readable runs & args:** `lumvar run FILE --json` emits one JSON object; `--args-json '{...}'` passes structured entry inputs; `--rpc` delegates unbound tools to a host process over NDJSON stdio.
+
 ## Running for real
 
 - `lumvar run FILE --stats` uses the `sim` engine: deterministic placeholder text, exact accounting. The runtime fails closed: calling an unbound tool is an error unless you pass `--mock-tools`.
+- `lumvar run FILE --fixtures tests.json --adversarial` runs deterministically with scripted tool/gen responses (`{"tools": {...}, "gens": [...]}`) and appends a prompt-injection test payload to every untrusted string tool output.
 - `lumvar run FILE --engine anthropic --stats` runs on Claude (`ANTHROPIC_API_KEY`).
 - `lumvar run FILE --engine openai --stats` runs on OpenAI (`OPENAI_API_KEY`).
 - `lumvar run FILE --engine http --endpoint http://localhost:8000 --dialect vllm` for self-hosted servers (`sglang`, `vllm`, `llamacpp`, `openai-chat`, `anthropic`). `LUMVAR_API_KEY` or `OPENAI_API_KEY` is sent as a bearer token. See `docs/providers.md`.
