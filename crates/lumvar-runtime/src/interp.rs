@@ -110,6 +110,8 @@ pub enum ToolImpl {
     Echo,
     /// An in-process implementation (used by embedders and by the noninterference tests).
     Func(Box<dyn FnMut(&[Value]) -> String>),
+    /// In-process tool implementation receiving named arguments as JSON and returning `Result<String, String>`.
+    Handler(Box<dyn FnMut(&serde_json::Map<String, serde_json::Value>) -> Result<String, String>>),
 }
 
 pub struct Interp<'a> {
@@ -134,6 +136,9 @@ pub struct Interp<'a> {
     /// Kill a `Command` tool that runs longer than this and fail the run.
     /// `None` disables the limit. Default: 60 seconds.
     pub tool_timeout: Option<Duration>,
+    /// Optional fallback handler invoked for any tool not explicitly bound in `tools`
+    /// (used by `--rpc` to delegate tool calls over bidirectional NDJSON stdio).
+    pub rpc_handler: Option<Box<dyn FnMut(&str, &serde_json::Map<String, serde_json::Value>) -> Result<String, String>>>,
     /// `endorse` sites the information-flow analysis of the entry visited,
     /// keyed by (call path, call span). `Some` is the check for a site that
     /// untrusted data reaches on that path; `None` means trusted there.
@@ -199,6 +204,7 @@ impl<'a> Interp<'a> {
             mock_tools: false,
             tool_env_args: false,
             tool_timeout: Some(DEFAULT_TOOL_TIMEOUT),
+            rpc_handler: None,
             endorse_sites: HashMap::new(),
             endorse_by_span: HashMap::new(),
             flow_report: None,
@@ -629,34 +635,8 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn from_json(&self, t: &Ty, j: &serde_json::Value) -> Result<Value, String> {
-        use serde_json::Value as J;
-        Ok(match (t, j) {
-            (Ty::Str(b), J::String(s)) => {
-                if let Some(b) = b.filter(|b| s.len() as u64 > *b) {
-                    return Err(format!("string is {} tokens (bytes), more than str<={b}", s.len()));
-                }
-                Value::Str(s.clone())
-            }
-            (Ty::Int, J::Number(n)) => Value::Int(n.as_i64().ok_or("expected an integer")?),
-            (Ty::Float, J::Number(n)) => Value::Float(n.as_f64().unwrap_or(0.0)),
-            (Ty::Bool, J::Bool(b)) => Value::Bool(*b),
-            (Ty::List(e, n), J::Array(xs)) => {
-                if xs.len() as u64 > *n {
-                    return Err(format!("list has {} items, at most {n} allowed", xs.len()));
-                }
-                Value::List(xs.iter().map(|x| self.from_json(e, x)).collect::<Result<_, _>>()?)
-            }
-            (Ty::Record(name), J::Object(m)) => {
-                let mut fs = Vec::new();
-                for (k, ft) in &self.ck.schemas[name] {
-                    let v = m.get(k).ok_or_else(|| format!("missing field `{k}`"))?;
-                    fs.push((k.clone(), self.from_json(ft, v)?));
-                }
-                Value::Record(name.clone(), fs)
-            }
-            (t, j) => return Err(format!("expected {t}, got {j}")),
-        })
+    pub fn from_json(&self, t: &Ty, j: &serde_json::Value) -> Result<Value, String> {
+        json_to_value(self.ck, t, j)
     }
 
     fn call(&mut self, name: &Ident, args: &[Expr], sp: Span) -> R<Value> {
@@ -797,32 +777,27 @@ impl<'a> Interp<'a> {
     fn run_tool(&mut self, name: &str, params: &[(String, Ty)], ret: &Ty, vals: &[Value]) -> Result<String, String> {
         let args: serde_json::Map<String, serde_json::Value> = params.iter().zip(vals).map(|((k, _), v)| (k.clone(), value_to_json(v))).collect();
         self.tool_log.push((name.to_string(), vals.iter().map(|v| v.to_string()).collect()));
-        let mock = self.mock_tools;
-        let imp = match self.tools.get_mut(name) {
-            Some(imp) => imp,
-            None if mock => &mut ToolImpl::Echo,
-            None => {
-                return Err(format!(
-                    "tool `{name}` is not bound to an implementation; bind it with `--tool {name}='<command>'` (or `Interp::bind_tool`), or pass `--mock-tools` to answer every unbound tool with a placeholder"
-                ))
-            }
-        };
-        match imp {
-            ToolImpl::Func(f) => Ok(f(vals)),
-            ToolImpl::Echo => match ret {
-                Ty::Str(_) => {
-                    let parts: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
-                    Ok(format!("[{name} result for: {}]", parts.join(", ")))
+        if let Some(imp) = self.tools.get_mut(name) {
+            return match imp {
+                ToolImpl::Func(f) => Ok(f(vals)),
+                ToolImpl::Handler(f) => f(&args),
+                ToolImpl::Echo => echo_tool(name, ret, vals, |t| self.shape_of(t).minimal(&mut 0)),
+                ToolImpl::Command(cmd) => {
+                    let cmd = cmd.clone();
+                    let env: Vec<(String, String)> = if self.tool_env_args { params.iter().zip(vals).map(|((k, _), v)| (format!("LUMVAR_ARG_{}", k.to_uppercase()), v.to_string())).collect() } else { vec![] };
+                    run_command(name, &cmd, serde_json::Value::Object(args).to_string(), &env, self.tool_timeout)
                 }
-                Ty::Unit => Ok(String::new()),
-                other => Ok(self.shape_of(other).minimal(&mut 0)),
-            },
-            ToolImpl::Command(cmd) => {
-                let cmd = cmd.clone();
-                let env: Vec<(String, String)> = if self.tool_env_args { params.iter().zip(vals).map(|((k, _), v)| (format!("LUMVAR_ARG_{}", k.to_uppercase()), v.to_string())).collect() } else { vec![] };
-                run_command(name, &cmd, serde_json::Value::Object(args).to_string(), &env, self.tool_timeout)
-            }
+            };
         }
+        if let Some(rpc) = self.rpc_handler.as_mut() {
+            return rpc(name, &args);
+        }
+        if self.mock_tools {
+            return echo_tool(name, ret, vals, |t| self.shape_of(t).minimal(&mut 0));
+        }
+        Err(format!(
+            "tool `{name}` is not bound to an implementation; bind it with `--tool {name}='<command>'` (or `Interp::bind_tool`), or pass `--mock-tools` to answer every unbound tool with a placeholder"
+        ))
     }
 }
 
@@ -905,7 +880,7 @@ fn run_command(name: &str, cmd: &str, stdin: String, env: &[(String, String)], t
 }
 
 /// Kill a tool and everything it started.
-fn kill_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // The child leads its own process group (pgid == its pid); kill the whole group.
@@ -1033,7 +1008,51 @@ fn expr_label(e: &Expr) -> String {
     }
 }
 
-fn value_to_json(v: &Value) -> serde_json::Value {
+fn echo_tool(name: &str, ret: &Ty, vals: &[Value], minimal: impl FnOnce(&Ty) -> String) -> Result<String, String> {
+    match ret {
+        Ty::Str(_) => {
+            let parts: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+            Ok(format!("[{name} result for: {}]", parts.join(", ")))
+        }
+        Ty::Unit => Ok(String::new()),
+        other => Ok(minimal(other)),
+    }
+}
+
+/// Deserialize a JSON value into a typed Lumvar [`Value`], enforcing `str<=N`
+/// byte bounds and list maximum lengths.
+pub fn json_to_value(ck: &Checked, t: &Ty, j: &serde_json::Value) -> Result<Value, String> {
+    use serde_json::Value as J;
+    Ok(match (t, j) {
+        (Ty::Str(b), J::String(s)) => {
+            if let Some(b) = b.filter(|b| s.len() as u64 > *b) {
+                return Err(format!("string is {} tokens (bytes), more than str<={b}", s.len()));
+            }
+            Value::Str(s.clone())
+        }
+        (Ty::Int, J::Number(n)) => Value::Int(n.as_i64().ok_or("expected an integer")?),
+        (Ty::Float, J::Number(n)) => Value::Float(n.as_f64().unwrap_or(0.0)),
+        (Ty::Bool, J::Bool(b)) => Value::Bool(*b),
+        (Ty::Unit, J::Null) => Value::Unit,
+        (Ty::List(e, n), J::Array(xs)) => {
+            if xs.len() as u64 > *n {
+                return Err(format!("list has {} items, at most {n} allowed", xs.len()));
+            }
+            Value::List(xs.iter().map(|x| json_to_value(ck, e, x)).collect::<Result<_, _>>()?)
+        }
+        (Ty::Record(name), J::Object(m)) => {
+            let mut fs = Vec::new();
+            for (k, ft) in &ck.schemas[name] {
+                let v = m.get(k).ok_or_else(|| format!("missing field `{k}`"))?;
+                fs.push((k.clone(), json_to_value(ck, ft, v)?));
+            }
+            Value::Record(name.clone(), fs)
+        }
+        (t, j) => return Err(format!("expected {t}, got {j}")),
+    })
+}
+
+pub fn value_to_json(v: &Value) -> serde_json::Value {
     match v {
         Value::Str(s) => serde_json::Value::String(s.clone()),
         Value::Int(i) => (*i).into(),

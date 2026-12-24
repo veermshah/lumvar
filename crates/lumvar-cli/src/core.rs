@@ -490,3 +490,22 @@ pub fn parse_args(params: &[(String, Ty)], args: &[String], allow_files: bool) -
     }
     Ok(out)
 }
+
+/// Parse entry arguments from a JSON object string (supports structured `schema` records and lists).
+pub fn parse_args_json(ck: &lumvar_types::Checked, params: &[(String, Ty)], raw: &str) -> Result<Vec<Value>, String> {
+    let v: Json = serde_json::from_str(raw).map_err(|e| format!("invalid --args-json: {e}"))?;
+    let mut obj = match v {
+        Json::Object(m) => m,
+        _ => return Err("--args-json must be a JSON object mapping parameter names to values".into()),
+    };
+    let mut out = Vec::with_capacity(params.len());
+    for (name, ty) in params {
+        let j = obj.remove(name).ok_or_else(|| format!("missing argument `{name}` in --args-json"))?;
+        let val = lumvar_runtime::json_to_value(ck, ty, &j).map_err(|e| format!("argument `{name}`: {e}"))?;
+        out.push(val);
+    }
+    if let Some(k) = obj.keys().next() {
+        return Err(format!("unknown argument `{k}` in --args-json"));
+    }
+    Ok(out)
+}

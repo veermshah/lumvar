@@ -1014,3 +1014,134 @@ fn run_rejects_invalid_bool_arg() {
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("true") && err.contains("false"), "{err}");
 }
+
+#[test]
+fn run_json_and_args_json() {
+    let d = scratch("run_json");
+    std::fs::write(
+        d.join("app.lum"),
+        "schema Ticket { id: int, title: str<=16 }\nfn main(t: Ticket) -> int {\n  print(t.title)\n  return t.id + 1\n}\n",
+    )
+    .unwrap();
+    let (code, out, err) = lumvar_in(&d, &["run", "app.lum", "--args-json", r#"{"t":{"id":41,"title":"hi"}}"#, "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let v = json(&out);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["result"], 42);
+    assert_eq!(v["output"], serde_json::json!(["hi"]));
+    assert_eq!(v["engine"], "sim");
+    assert!(v["stats"]["gen_calls"].is_u64());
+
+    // str<=16 bound violation fails cleanly with exit code 2.
+    let (code, _, err) = lumvar_in(&d, &["run", "app.lum", "--args-json", r#"{"t":{"id":1,"title":"this title is way too long for 16 bytes"}}"#, "--json"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("str<=16"), "{err}");
+}
+
+#[test]
+fn run_rpc_round_trips_structured_tools_and_propagates_errors() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let d = scratch("run_rpc");
+    std::fs::write(
+        d.join("rpc_agent.lum"),
+        r#"
+model claude = "claude-sonnet-5-5"
+schema Ticket { id: int, title: str<=32 }
+tool get_ticket(id: int) -> Ticket
+@privileged tool close_ticket(id: str<=24) -> str<=32
+fn main(ticket_id: int) -> str<=32 {
+  let t = get_ticket(ticket_id)
+  let base = open claude
+  let (base, verdict) = speculate base {
+    let (c, v) = gen base ++ t.title max 8 as choice["close", "keep"]
+    rollback v
+  }
+  drop base
+  if endorse(verdict) == "close" {
+    return close_ticket(to_str(ticket_id))
+  }
+  return "kept"
+}
+"#,
+    )
+    .unwrap();
+
+    // Success round-trip.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumvar"))
+        .args(["run", "rpc_agent.lum", "--rpc", "--args-json", r#"{"ticket_id":7}"#])
+        .current_dir(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut calls = Vec::new();
+    let mut done_msg = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdout.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+        match msg["type"].as_str() {
+            Some("tool_call") => {
+                let id = msg["id"].as_u64().unwrap();
+                let tool = msg["tool"].as_str().unwrap();
+                calls.push(tool.to_string());
+                let reply = match tool {
+                    "get_ticket" => {
+                        assert_eq!(msg["args"]["id"], 7);
+                        serde_json::json!({"type": "tool_result", "id": id, "ok": true, "value": {"id": 7, "title": "duplicate"}})
+                    }
+                    "close_ticket" => {
+                        assert_eq!(msg["args"]["id"], "7");
+                        serde_json::json!({"type": "tool_result", "id": id, "ok": true, "value": "closed-7"})
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                writeln!(stdin, "{reply}").unwrap();
+                stdin.flush().unwrap();
+            }
+            Some("done") => {
+                done_msg = Some(msg);
+                break;
+            }
+            other => panic!("unexpected rpc message type {other:?}: {msg}"),
+        }
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let done = done_msg.unwrap();
+    assert_eq!(done["ok"], true, "{done}");
+    assert!(calls.contains(&"get_ticket".to_string()));
+    assert!(done["result"] == "closed-7" || done["result"] == "kept", "{done}");
+
+    // Tool error propagation (`ok: false` -> runtime error exit code 3).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumvar"))
+        .args(["run", "rpc_agent.lum", "--rpc", "--args-json", r#"{"ticket_id":9}"#])
+        .current_dir(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(msg["type"], "tool_call");
+    writeln!(stdin, "{}", serde_json::json!({"type": "tool_result", "id": msg["id"], "ok": false, "error": "db offline"})).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let done: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(done["type"], "done");
+    assert_eq!(done["ok"], false);
+    assert!(done["runtime_error"].as_str().unwrap().contains("db offline"), "{done}");
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+}

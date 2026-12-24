@@ -171,6 +171,15 @@ enum Cmd {
         /// Entry arguments: --arg doc=@file.txt --arg n=3
         #[arg(long = "arg", value_name = "NAME=VALUE")]
         args: Vec<String>,
+        /// Entry arguments as a JSON object (supports structured schema/list inputs).
+        #[arg(long, value_name = "JSON", conflicts_with = "args")]
+        args_json: Option<String>,
+        /// Emit one structured JSON document on stdout (`{ ok, entry, engine, result, output, tool_calls, stats, planned }`).
+        #[arg(long, conflicts_with = "rpc")]
+        json: bool,
+        /// Bidirectional NDJSON-RPC mode over stdio for host-app tool callbacks (used by generated Python/TS clients).
+        #[arg(long)]
+        rpc: bool,
         /// Print measured engine statistics next to the static plan.
         #[arg(long)]
         stats: bool,
@@ -389,7 +398,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mock_tools, tool_env_args, tool_timeout, args, stats, policy } => {
+        Cmd::Run { file, entry, engine, endpoint, dialect, temperature, timeout, max_retries, request_deadline, effort, reasoning_headroom, model, tools, mock_tools, tool_env_args, tool_timeout, args, args_json, json, rpc, stats, policy } => {
             let src = load(&file)?;
             let pol = load_policy(&file, &policy, Some(&entry))?;
             let (prog, ck) = match frontend_with(&src, &pol.opts) {
@@ -405,7 +414,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     return Ok(ExitCode::from(1));
                 }
             }
-            let entry_args = core::parse_args(&info.sig.params, &args, true)?;
+            let entry_args = match &args_json {
+                Some(raw) => core::parse_args_json(&ck, &info.sig.params, raw)?,
+                None => core::parse_args(&info.sig.params, &args, true)?,
+            };
             let mut sim;
             let mut http;
             let eng: &mut dyn Engine = match engine {
@@ -457,6 +469,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let mut it = Interp::new(&prog, &ck, eng);
             let (flow_report, _) = lumvar_types::flow::analyze_with(&prog, &ck, &pol.opts);
             it.set_flow_report(std::rc::Rc::new(flow_report));
+            it.echo = !(json || rpc);
             it.mock_tools = mock_tools;
             it.tool_env_args = tool_env_args;
             it.tool_timeout = (tool_timeout > 0).then(|| std::time::Duration::from_secs(tool_timeout));
@@ -464,7 +477,102 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 let (n, c) = t.split_once('=').ok_or("--tool expects NAME=CMD")?;
                 it.bind_tool(n, ToolImpl::Command(c.to_string()));
             }
+            if rpc {
+                let mut next_id: u64 = 1;
+                it.rpc_handler = Some(Box::new(move |tool_name, tool_args| {
+                    use std::io::{BufRead, Write};
+                    let id = next_id;
+                    next_id += 1;
+                    let req = serde_json::json!({
+                        "type": "tool_call",
+                        "id": id,
+                        "tool": tool_name,
+                        "args": tool_args,
+                    });
+                    {
+                        let mut out = std::io::stdout().lock();
+                        writeln!(out, "{}", serde_json::to_string(&req).unwrap()).map_err(|e| format!("rpc stdout write failed: {e}"))?;
+                        out.flush().map_err(|e| format!("rpc stdout flush failed: {e}"))?;
+                    }
+                    let stdin = std::io::stdin();
+                    let mut stdin = stdin.lock();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let n = stdin.read_line(&mut line).map_err(|e| format!("rpc stdin read failed: {e}"))?;
+                        if n == 0 {
+                            return Err(format!("rpc host closed stdin while awaiting result for tool `{tool_name}` (id {id})"));
+                        }
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let msg: serde_json::Value = serde_json::from_str(&line).map_err(|e| format!("invalid rpc tool_result JSON: {e}"))?;
+                        let got_id = msg.get("id").and_then(|v| v.as_u64());
+                        if got_id != Some(id) {
+                            return Err(format!("rpc id mismatch: expected {id}, got {got_id:?}"));
+                        }
+                        if msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            let val = msg.get("value").cloned().unwrap_or(serde_json::Value::Null);
+                            return Ok(match val {
+                                serde_json::Value::String(s) => s,
+                                other => other.to_string(),
+                            });
+                        } else {
+                            let err = msg.get("error").and_then(|v| v.as_str()).unwrap_or("tool error");
+                            return Err(err.to_string());
+                        }
+                    }
+                }));
+            }
             let result = it.run(&entry, entry_args);
+            let output = std::mem::take(&mut it.output);
+            let tool_calls: Vec<serde_json::Value> = it.tool_log.iter().map(|(t, a)| serde_json::json!({"tool": t, "args": a})).collect();
+            let eng_stats = it.engine.stats();
+            let planned = plan.as_ref().map(|p| {
+                serde_json::json!({
+                    "peak_kv_bytes": p.peak_kv_bytes,
+                    "prefill_tokens": p.prefill_tokens,
+                    "decode_tokens": p.decode_tokens,
+                })
+            });
+            if json || rpc {
+                let mut payload = match result {
+                    Ok(v) => serde_json::json!({
+                        "ok": true,
+                        "entry": entry,
+                        "engine": eng_stats.engine,
+                        "result": lumvar_runtime::value_to_json(&v),
+                        "output": output,
+                        "tool_calls": tool_calls,
+                        "stats": eng_stats,
+                        "planned": planned,
+                    }),
+                    Err(e) => {
+                        let at = e.span.map(|sp| {
+                            let (l, c) = src.line_col(sp.start);
+                            serde_json::json!({"line": l + 1, "column": c + 1})
+                        });
+                        serde_json::json!({
+                            "ok": false,
+                            "entry": entry,
+                            "engine": eng_stats.engine,
+                            "runtime_error": e.message,
+                            "at": at,
+                            "output": output,
+                            "tool_calls": tool_calls,
+                            "stats": eng_stats,
+                        })
+                    }
+                };
+                let ok = payload["ok"].as_bool().unwrap_or(false);
+                if rpc {
+                    payload["type"] = serde_json::json!("done");
+                    emit(&format!("{}\n", serde_json::to_string(&payload).unwrap()));
+                } else {
+                    print_json(&payload);
+                }
+                return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(3) });
+            }
             match result {
                 Ok(v) => {
                     if !matches!(v, Value::Unit) {
@@ -483,7 +591,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
             if stats {
-                let s = it.engine.stats();
+                let s = eng_stats;
                 eprintln!("\n── engine: {} ──", s.engine);
                 let row = |name: &str, measured: String, planned: String, ok: bool| {
                     eprintln!("  {name:<16} {measured:>14}   planned ≤ {planned:<14} {}", if ok { "✓" } else { "✗" });
