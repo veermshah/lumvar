@@ -7,12 +7,12 @@
     "url": "https://github.com/veermshah/lumvar",
     "source": "github"
   },
-  "version": "0.4.1",
+  "version": "0.5.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "lumvar",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "runtimeHint": "npx",
       "packageArguments": [
         {
@@ -27,7 +27,7 @@
     {
       "registryType": "pypi",
       "identifier": "lumvar",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "runtimeHint": "uvx",
       "packageArguments": [
         {
