@@ -1145,3 +1145,96 @@ fn main(ticket_id: int) -> str<=32 {
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(3));
 }
+
+#[test]
+fn generate_python_and_ts_clients_work_end_to_end() {
+    let d = scratch("codegen");
+    let agent = d.join("triage.lum");
+    std::fs::write(
+        &agent,
+        r#"
+model claude = "claude-sonnet-5-5"
+schema Ticket { id: int, title: str<=32 }
+tool get_ticket(id: int) -> Ticket
+@privileged tool close_ticket(id: str<=24) -> str<=32
+fn main(ticket_id: int) -> str<=32 {
+  let t = get_ticket(ticket_id)
+  let base = open claude
+  let (base, verdict) = speculate base {
+    let (c, v) = gen base ++ t.title max 8 as choice["close", "keep"]
+    rollback v
+  }
+  drop base
+  if endorse(verdict) == "close" {
+    return close_ticket(to_str(ticket_id))
+  }
+  return "kept"
+}
+"#,
+    )
+    .unwrap();
+    let py_out = d.join("py_client");
+    let (code, out, err) = lumvar_in(&d, &["generate", "triage.lum", "--lang", "python", "--out", py_out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(py_out.join("_runtime.py").exists() && py_out.join("triage.py").exists() && py_out.join("__init__.py").exists());
+
+    let py_driver = d.join("driver.py");
+    std::fs::write(
+        &py_driver,
+        r#"
+import asyncio, sys
+sys.path.insert(0, sys.argv[1])
+from py_client import triage, LumvarError
+
+def sync_get(id: int) -> triage.Ticket:
+    return triage.Ticket(id=id, title="duplicate charge")
+
+def sync_close(id: str) -> str:
+    return f"closed-{id}"
+
+r = triage.run_main(7, tools={"get_ticket": sync_get, "close_ticket": sync_close})
+assert r.result in ("closed-7", "kept"), r
+
+async def async_get(id: int) -> triage.Ticket:
+    await asyncio.sleep(0)
+    return triage.Ticket(id=id, title="refund request")
+
+async def async_close(id: str) -> str:
+    await asyncio.sleep(0)
+    return f"aclosed-{id}"
+
+async def run_async():
+    r2 = await triage.arun_main(8, tools={"get_ticket": async_get, "close_ticket": async_close})
+    assert r2.result in ("aclosed-8", "kept"), r2
+    try:
+        def boom(id: int):
+            raise ValueError("boom from python")
+        await triage.arun_main(9, tools={"get_ticket": boom, "close_ticket": async_close})
+        raise AssertionError("expected LumvarError")
+    except LumvarError as e:
+        assert "boom from python" in str(e), e
+
+asyncio.run(run_async())
+print("PY_OK")
+"#,
+    )
+    .unwrap();
+    let out = Command::new("python3")
+        .args([py_driver.to_str().unwrap(), d.to_str().unwrap()])
+        .env("LUMVAR_BIN", env!("CARGO_BIN_EXE_lumvar"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("PY_OK"));
+
+    // TypeScript generation
+    let ts_out = d.join("ts_client");
+    let (code, out, err) = lumvar_in(&d, &["generate", "triage.lum", "--lang", "ts", "--out", ts_out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let ts_mod = std::fs::read_to_string(ts_out.join("triage.ts")).unwrap();
+    assert!(ts_mod.contains("export interface Ticket"), "{ts_mod}");
+    assert!(ts_mod.contains("export interface Tools"), "{ts_mod}");
+    assert!(ts_mod.contains("@privileged"), "{ts_mod}");
+    assert!(ts_mod.contains("export async function runMain"), "{ts_mod}");
+    assert!(ts_out.join("_runtime.ts").exists() && ts_out.join("index.ts").exists());
+}

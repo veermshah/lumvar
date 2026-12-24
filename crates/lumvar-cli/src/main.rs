@@ -1,3 +1,4 @@
+mod codegen;
 mod core;
 mod init;
 mod mcp;
@@ -94,6 +95,19 @@ enum Cmd {
     /// Run a Model Context Protocol server on stdio (tools: lumvar_check, lumvar_audit, lumvar_plan,
     /// lumvar_run, lumvar_explain, lumvar_guide).
     Mcp,
+    /// Generate typed Python or TypeScript client wrappers for Lumvar programs (backed by `lumvar run --rpc`).
+    Generate {
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Target language (`python` or `ts`).
+        #[arg(long, value_enum)]
+        lang: codegen::GenLang,
+        /// Output directory for the generated client package.
+        #[arg(long, short, default_value = "lumvar_client")]
+        out: PathBuf,
+        #[command(flatten)]
+        policy: PolicyArgs,
+    },
     /// Print the static plan: peak KV memory, prefill/decode cost, sharing, splices, context DAG.
     Plan {
         file: PathBuf,
@@ -312,6 +326,22 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Cmd::Mcp => {
             mcp::serve()?;
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Generate { paths, lang, out, policy } => {
+            let files = collect_files(&paths)?;
+            match codegen::generate(&files, lang, &out, &policy)? {
+                Ok(written) => {
+                    println!("generated {} file(s) in {}:", written.len(), out.display());
+                    for p in written {
+                        println!("  {}", p.display());
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    Ok(ExitCode::from(1))
+                }
+            }
         }
         Cmd::Plan { file, entry, json, policy } => {
             let src = load(&file)?;
