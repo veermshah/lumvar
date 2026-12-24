@@ -71,6 +71,7 @@ A variable that is later reassigned a longer string needs an annotation: `let be
 | `drop c, d` | statement | release contexts |
 | `speculate c { ... commit (c2, v) }` | `(Ctx<M>, T)` | keep the speculative context and value |
 | `speculate c { ... rollback v }` | `(Ctx<M>, T)` | restore `c` exactly, return only `v` (used as security quarantine) |
+| `quarantine c { ... v }` | `(Ctx<M>, T)` | rollback-only sugar for `speculate ... rollback` (rejects `commit`) |
 
 `gen` binds the context first: `let (c, text) = gen c ++ "prompt" max 64`.
 
@@ -147,7 +148,13 @@ Rules the checker enforces:
 
 ### The quarantine pattern (use this whenever an agent reads untrusted text and then acts)
 
-Read untrusted text inside `speculate ... rollback`, so the main context never holds it, and let only a constrained choice out. Then `endorse` the choice. `endorse(x)` is accepted only when `x` has a finite set of values the compiler knows (`as choice[...]`, a `bool`, or string literals) and the decision to endorse is not itself controlled by untrusted data (L0404, L0405). Each endorse admits log2(options) bits; bound the total with `@budget(endorse = Nbits)` (L0406).
+Read untrusted text inside `quarantine base { ... }` (sugar for `speculate ... rollback`), so the main context never holds it, and let only a constrained choice out. Then `endorse` the choice. `endorse(x)` is accepted only when `x` has a finite set of values the compiler knows (`as choice[...]`, a `bool`, or string literals) and the decision to endorse is not itself controlled by untrusted data (L0404, L0405). Each endorse admits log2(options) bits; bound the total with `@budget(endorse = Nbits)` (L0406).
+
+Two additional safe endorsement primitives:
+- `endorse_in(x, allowed, fallback)`: accepts `x` if it equals an element of a **trusted** bounded list `allowed: [T; <=N]`, else returns trusted `fallback` (charges `log2(N + 1)` bits into `@budget(endorse = ...)`).
+- `approve(value, prompt)`: human-in-the-loop gate with a **trusted** `prompt`. Fails closed unless a host approval handler approves (over `--rpc` or `--auto-approve` in tests).
+
+Data-residency proof: mark external API models `@egress model claude = "claude-sonnet-5-5"` (or set `[models.claude] egress = true` / `[defaults] hosted_models_egress = true` in `lumvar.policy.toml`). Secret data sent to an `@egress` model is rejected (`L0402`/`L0403`).
 
 ```lumvar
 model claude = "claude-sonnet-5-5"
@@ -194,7 +201,7 @@ fn main() {
 
 ## Budgets and planning
 
-`@budget(endorse = 8bits, prefill = 12000, kv = 2GiB)` on a function is a compile-time contract checked by `check`, `plan` and `run`. Units: `bits` for `endorse`, tokens (bytes) for `prefill`, `B KiB MiB GiB KB MB GB` for `kv` (self-hosted models only). Exceeding one is L0406 (`endorse`), L0201 (`prefill`), or L0200 (`kv`). `lumvar plan FILE` prints token bounds (and KV memory for self-hosted models).
+`@budget(endorse = 8bits, usd = 0.05, prefill = 12000, kv = 2GiB)` on a function is a compile-time contract checked by `check`, `plan` and `run`. Units: `bits` for `endorse`, dollars for `usd` (requires `input_usd` / `cached_usd` / `output_usd` per 1M tokens on the `model` block; prefix/fork reuse uses `cached_usd`), tokens (bytes) for `prefill`, `B KiB MiB GiB KB MB GB` for `kv` (self-hosted models only). Exceeding one is L0406 (`endorse`), L0203 (`usd`), L0201 (`prefill`), or L0200 (`kv`). `lumvar plan FILE` prints token bounds, cache-aware dollar estimates, and KV memory for self-hosted models.
 
 ## Structured output and tool returns
 
@@ -215,7 +222,7 @@ Tools can also declare structured return types (`schema`, `[T; <=N]`, `int`, `fl
 
 ## Builtins
 
-`print(x, ...)`, `len(s)`, `contains(s, sub)`, `to_str(x)` (`str<=24`), `trim(s)`, `endorse(x)`, `declassify(x)`. `x |> f(a)` means `f(x, a)`. Operators: `+ - * /`, `== != < <= > >=`, `&& || !`. `if cond { } else if { } else { }`.
+`print(x, ...)`, `len(s)`, `contains(s, sub)`, `to_str(x)` (`str<=24`), `trim(s)`, `endorse(x)`, `endorse_in(x, allowed, fallback)`, `approve(x, prompt)`, `declassify(x)`. `x |> f(a)` means `f(x, a)`. Operators: `+ - * /`, `== != < <= > >=`, `&& || !`. `if cond { } else if { } else { }`.
 
 ## Connecting to Python, TypeScript, and MCP
 

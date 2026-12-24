@@ -1504,3 +1504,50 @@ fn main() -> str<=64 {
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));
 }
+
+#[test]
+fn dollar_budget_checks_and_accounts_for_prefix_caching() {
+    let d = scratch("usd_budget");
+    let src = |cap: &str| {
+        format!(
+            r#"
+model claude = "claude-sonnet-5-5" {{ hosted: true, input_usd: 3.0, cached_usd: 0.30, output_usd: 15.0 }}
+prefix SYS: claude = "{sys}"
+
+@budget(usd = {cap})
+fn main() {{
+  let base = open SYS
+  let (a, b) = fork base
+  let (a, r1) = gen a ++ "Q1" max 100
+  drop a
+  let (b, r2) = gen b ++ "Q2" max 100
+  drop b
+}}
+"#,
+            sys = "x".repeat(1000)
+        )
+    };
+    // First call: ~1003 input ($0.003009) + 100 output ($0.0015) = $0.004509
+    // Second call (cached prefix): ~1001 cached ($0.0003003) + 2 uncached ($0.000006) + 100 output ($0.0015) = $0.001806
+    // Total ≈ $0.00632 (vs ~$0.00902 without caching!)
+    std::fs::write(d.join("ok.lum"), src("0.007")).unwrap();
+    let (code, out, err) = lumvar_in(&d, &["check", "ok.lum"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("est ≤ $0.0063"), "{out}");
+
+    // Budget below cached cost fails with L0203.
+    std::fs::write(d.join("over.lum"), src("0.005")).unwrap();
+    let (code, _, err) = lumvar_in(&d, &["check", "over.lum"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("[L0203]"), "{err}");
+
+    // Missing model pricing fails with L0203 instead of silently passing.
+    std::fs::write(
+        d.join("noprice.lum"),
+        "model claude = \"claude-sonnet-5-5\"\n@budget(usd = 1.0)\nfn main() {\n  let (c, r) = gen open claude ++ \"hi\" max 8\n  drop c\n}\n",
+    )
+    .unwrap();
+    let (code, _, err) = lumvar_in(&d, &["check", "noprice.lum"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("[L0203]"), "{err}");
+}

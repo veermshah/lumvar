@@ -923,7 +923,8 @@ fn check(paths: &[PathBuf], format: Format, policy: &PolicyArgs) -> Result<ExitC
                 }
                 for p in &r.plans {
                     let budget = p.budget_kv_bytes.map(|b| format!(" / budget {}", human_bytes(b as f64))).unwrap_or_default();
-                    println!("  {:<16} peak KV ≤ {}{budget} · prefill ≤ {} tok · decode ≤ {} tok", p.entry, human_bytes(p.peak_kv_bytes), p.prefill_tokens, p.decode_tokens);
+                    let usd = p.est_usd.map(|c| format!(" · est ≤ ${c:.4}")).unwrap_or_default();
+                    println!("  {:<16} peak KV ≤ {}{budget} · prefill ≤ {} tok · decode ≤ {} tok{usd}", p.entry, human_bytes(p.peak_kv_bytes), p.prefill_tokens, p.decode_tokens);
                 }
             }
             if many {

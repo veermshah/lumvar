@@ -59,7 +59,7 @@ A second error (`L0402`) flags that the secret email text would leave through `s
 
 ### The safe version (quarantine + constrained choice)
 
-Read untrusted input inside a `speculate ... rollback` quarantine so your main context never holds attacker text, and let only a fixed `choice[...]` escape under an explicit budget:
+Read untrusted input inside a `quarantine` block (sugar for `speculate ... rollback`) so your main context never holds attacker text, and let only a fixed `choice[...]` escape under an explicit budget:
 
 ```lumvar
 model claude = "claude-sonnet-5-5"
@@ -71,14 +71,20 @@ tool read_email(i: int) -> str<=1024 @secret
 @budget(endorse = 2bits)
 fn main() {
   let base = open TRIAGE
-  let (base, verdict) = speculate base {
+  let (base, verdict) = quarantine base {
     let (c, v) = gen base ++ "\n<email>\n" ++ read_email(0) ++ "\n</email>\nAction:" max 8 as choice["archive", "keep"]
-    rollback v
+    v
   }
   if endorse(verdict) == "archive" { let r = archive("0") }
   drop base
 }
 ```
+
+Beyond fixed choices, Lumvar also supports:
+- **Dynamic allowlists (`endorse_in(x, trusted_list, fallback)`):** let the model pick one item from a trusted bounded list (`[T; <=N]`), charging `log2(N + 1)` bits into `@budget(endorse = ...)`.
+- **Human-in-the-loop gates (`approve(value, prompt)`):** require a trusted prompt and host approval (fails closed unless approved via handler, `--rpc`, or `--auto-approve`).
+- **Model data-residency (`@egress model` / `[models.*] egress = true`):** statically prove `@secret` / PII data never goes to third-party hosted APIs, only local/VPC models.
+- **Cache-aware dollar budgets (`@budget(usd = ...)`):** prove worst-case API cost per call using `input_usd`, `cached_usd`, and `output_usd` pricing.
 
 Now `lumvar audit` certifies the exact security boundary — no untrusted text can choose privileged actions except through the fixed `{archive, keep}` choice, and no secret data reaches egress. See [examples/inbox_agent.lum](examples/inbox_agent.lum) and [docs/information-flow.md](docs/information-flow.md).
 

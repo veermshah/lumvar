@@ -37,6 +37,7 @@ impl Item {
 #[derive(Clone, Debug)]
 pub enum ModelVal {
     Int(u64, Span),
+    Float(f64, Span),
     Ident(Ident),
 }
 

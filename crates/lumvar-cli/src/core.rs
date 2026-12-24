@@ -109,6 +109,8 @@ fn plans_json(plans: &[Plan]) -> Vec<Json> {
                 "prefill_tokens": p.prefill_tokens,
                 "budget_prefill": p.budget_prefill,
                 "decode_tokens": p.decode_tokens,
+                "est_usd": p.est_usd,
+                "budget_usd": p.budget_usd,
             })
         })
         .collect()

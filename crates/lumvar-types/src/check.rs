@@ -27,6 +27,10 @@ pub struct ModelInfo {
     pub hosted: bool,
     /// Declared `@egress` (sends context data outside the trust boundary).
     pub egress: bool,
+    /// Optional pricing per 1M tokens for `@budget(usd = ...)`.
+    pub input_usd_per_mtok: Option<f64>,
+    pub cached_usd_per_mtok: Option<f64>,
+    pub output_usd_per_mtok: Option<f64>,
 }
 
 impl ModelInfo {
@@ -55,6 +59,8 @@ pub struct Budget {
     pub prefill: Option<u64>,
     /// Upper bound on bits of untrusted influence admitted by `endorse`.
     pub endorse_bits: Option<u64>,
+    /// Upper bound on worst-case estimated USD cost (requires model pricing fields).
+    pub usd: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -368,6 +374,9 @@ impl<'a> Checker<'a> {
             max_ctx: None,
             hosted: false,
             egress,
+            input_usd_per_mtok: None,
+            cached_usd_per_mtok: None,
+            output_usd_per_mtok: None,
         };
         let mut have = HashSet::new();
         // A hosted API model: `model m = "id"` with no block, or `{ hosted: true, ... }`.
@@ -381,6 +390,12 @@ impl<'a> Checker<'a> {
                 ("block", ModelVal::Int(n, _)) if *n > 0 => info.block = *n,
                 ("max_ctx", ModelVal::Int(n, _)) => info.max_ctx = Some(*n),
                 ("hosted", ModelVal::Ident(id)) if id.name == "true" || id.name == "false" => info.hosted = id.name == "true",
+                ("input_usd", ModelVal::Float(f, _)) if *f >= 0.0 => info.input_usd_per_mtok = Some(*f),
+                ("input_usd", ModelVal::Int(n, _)) => info.input_usd_per_mtok = Some(*n as f64),
+                ("cached_usd", ModelVal::Float(f, _)) if *f >= 0.0 => info.cached_usd_per_mtok = Some(*f),
+                ("cached_usd", ModelVal::Int(n, _)) => info.cached_usd_per_mtok = Some(*n as f64),
+                ("output_usd", ModelVal::Float(f, _)) if *f >= 0.0 => info.output_usd_per_mtok = Some(*f),
+                ("output_usd", ModelVal::Int(n, _)) => info.output_usd_per_mtok = Some(*n as f64),
                 ("kv", ModelVal::Ident(id)) => match Format::parse(&id.name) {
                     Some(f) => info.kv_fmt = f,
                     None => self.err("L0303", id.span, format!("unknown KV format `{}`", id.name)),
@@ -409,6 +424,14 @@ impl<'a> Checker<'a> {
             match a.name.name.as_str() {
                 "budget" => {
                     for arg in &a.args {
+                        if arg.key.name == "usd" {
+                            match &arg.value {
+                                AttrVal::Float(f) if *f >= 0.0 => b.usd = Some(*f),
+                                AttrVal::Int(v, None) => b.usd = Some(*v as f64),
+                                _ => self.err("L0118", arg.span, "`usd` budget must be a non-negative number without a unit"),
+                            }
+                            continue;
+                        }
                         let val = match &arg.value {
                             AttrVal::Int(v, suf) => match unit_mult(suf.as_deref()) {
                                 Some(m) => v.checked_mul(m),
@@ -426,7 +449,7 @@ impl<'a> Checker<'a> {
                             "kv" => b.kv_bytes = val,
                             "prefill" => b.prefill = val,
                             "endorse" => b.endorse_bits = val,
-                            _ => self.err("L0118", arg.key.span, "budget keys are `kv`, `prefill` and `endorse`"),
+                            _ => self.err("L0118", arg.key.span, "budget keys are `kv`, `prefill`, `endorse` and `usd`"),
                         }
                     }
                 }

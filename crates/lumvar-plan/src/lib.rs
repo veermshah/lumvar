@@ -59,6 +59,10 @@ struct State {
     hidden: Vec<CtxId>,
     prefill: u64,
     decode: u64,
+    /// Estimated worst-case USD cost accumulated across `gen` calls on models with pricing.
+    est_usd: f64,
+    /// Segments already sent to a provider on every path reaching this state (eligible for `cached_usd`).
+    sent_segs: HashSet<SegId>,
     diverged: bool,
 }
 
@@ -126,6 +130,10 @@ pub struct Plan {
     pub decode_tokens: u64,
     pub budget_kv_bytes: Option<u64>,
     pub budget_prefill: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
     /// True when a declared KV-byte budget could not be checked because
     /// every model the function uses is hosted (no KV geometry).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -245,7 +253,7 @@ pub fn plan_fn(prog: &Program, ck: &Checked, src: &Source, name: &str) -> Option
     if p.aborted {
         p.diags.push(Diagnostic::error("L0200", f.name.span, "program too large to plan (more than 2,000,000 abstract steps)"));
     }
-    let (prefill, decode) = final_state.as_ref().map(|(s, _)| (s.prefill, s.decode)).unwrap_or((0, 0));
+    let (prefill, decode, max_usd) = final_state.as_ref().map(|(s, _)| (s.prefill, s.decode, s.est_usd)).unwrap_or((0, 0, 0.0));
     let mut live: Vec<LiveCtx> = p
         .peak_ids
         .iter()
@@ -286,6 +294,22 @@ pub fn plan_fn(prog: &Program, ck: &Checked, src: &Source, name: &str) -> Option
     if let Some(b) = info.budget.prefill {
         if prefill > b {
             p.diags.push(Diagnostic::error("L0201", f.name.span, format!("worst-case prefill of {prefill} tokens exceeds the budget of {b}")));
+        }
+    }
+    let any_priced = used.iter().any(|m| {
+        let mi = &ck.models[*m];
+        mi.input_usd_per_mtok.is_some() || mi.output_usd_per_mtok.is_some()
+    });
+    let est_usd = any_priced.then_some(max_usd);
+    if let Some(cap) = info.budget.usd {
+        match est_usd {
+            Some(cost) if cost > cap + 1e-9 => {
+                p.diags.push(Diagnostic::error("L0203", f.name.span, format!("worst-case estimated cost ${cost:.4} exceeds @budget(usd = ${cap:.4})")));
+            }
+            None => {
+                p.diags.push(Diagnostic::error("L0203", f.name.span, "cannot check @budget(usd = ...): no model declares pricing (`input_usd`, `output_usd`)"));
+            }
+            _ => {}
         }
     }
     let mut splices: Vec<SpliceCost> = p.splices.values().cloned().collect();
@@ -336,6 +360,8 @@ pub fn plan_fn(prog: &Program, ck: &Checked, src: &Source, name: &str) -> Option
         decode_tokens: decode,
         budget_kv_bytes: info.budget.kv_bytes,
         budget_prefill: info.budget.prefill,
+        est_usd,
+        budget_usd: info.budget.usd,
         kv_budget_skipped,
         kv_budget_note,
         models,
@@ -499,7 +525,17 @@ impl<'a> Planner<'a> {
     }
 
     fn join(&mut self, a: State, va: AVal, b: State, vb: AVal) -> (State, AVal) {
-        let mut out = State { scopes: vec![], ctxs: HashMap::new(), hidden: vec![], prefill: a.prefill.max(b.prefill), decode: a.decode.max(b.decode), diverged: false };
+        let sent_segs: HashSet<SegId> = a.sent_segs.intersection(&b.sent_segs).copied().collect();
+        let mut out = State {
+            scopes: vec![],
+            ctxs: HashMap::new(),
+            hidden: vec![],
+            prefill: a.prefill.max(b.prefill),
+            decode: a.decode.max(b.decode),
+            est_usd: a.est_usd.max(b.est_usd),
+            sent_segs,
+            diverged: false,
+        };
         for (id, c) in &a.ctxs {
             if b.ctxs.get(id) == Some(c) {
                 out.ctxs.insert(*id, c.clone());
@@ -908,6 +944,23 @@ impl<'a> Planner<'a> {
                     _ => AVal::Other,
                 };
                 let Some((cid, c)) = self.take_ctx(st, &cv) else { return AVal::Other };
+                let mi = &self.ck.models[&c.model];
+                if mi.input_usd_per_mtok.is_some() || mi.output_usd_per_mtok.is_some() {
+                    let mut cached_toks = 0u64;
+                    let mut uncached_toks = 0u64;
+                    for sid in &c.segs {
+                        let toks = self.segs[sid].tokens;
+                        if st.sent_segs.insert(*sid) {
+                            uncached_toks += toks;
+                        } else {
+                            cached_toks += toks;
+                        }
+                    }
+                    let in_rate = mi.input_usd_per_mtok.unwrap_or(0.0);
+                    let cache_rate = mi.cached_usd_per_mtok.unwrap_or(in_rate);
+                    let out_rate = mi.output_usd_per_mtok.unwrap_or(0.0);
+                    st.est_usd += (uncached_toks as f64 * in_rate + cached_toks as f64 * cache_rate + maxv as f64 * out_rate) / 1_000_000.0;
+                }
                 let block = self.block_of(&c.model);
                 let s = self.new_seg(&c.model, "gen", maxv, block, BTreeSet::new());
                 let mut segs = c.segs.clone();
@@ -1142,6 +1195,13 @@ impl Plan {
         };
         let _ = writeln!(o, "  prefill tokens    ≤ {}{}", thousands(self.prefill_tokens), pb);
         let _ = writeln!(o, "  decode tokens     ≤ {}", thousands(self.decode_tokens));
+        if let Some(cost) = self.est_usd {
+            let ub = match self.budget_usd {
+                Some(cap) => format!("  (budget ${cap:.4} {})", if cost <= cap + 1e-9 { "✓" } else { "✗ EXCEEDED" }),
+                None => String::new(),
+            };
+            let _ = writeln!(o, "  est. cost         ≤ ${cost:.4}{ub}");
+        }
         for m in &self.models {
             if m.longest_ctx_tokens > 0 {
                 let _ = writeln!(o, "  longest context   ≤ {} tokens ({})", thousands(m.longest_ctx_tokens), m.name);

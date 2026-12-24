@@ -155,6 +155,10 @@ codes! {
 "Some context could grow longer than the model's `max_ctx`.",
 "";
 
+"L0203", "dollar cost budget exceeded",
+"The planner's cache-aware worst-case dollar estimate exceeds `@budget(usd = ...)`, or no model in the function declares pricing (`input_usd`, `output_usd`).",
+"";
+
 "W0210", "splice forces re-prefill",
 "Splicing a span that is followed by other content forces every following token to be re-prefilled on engines without position-corrected KV editing. The warning reports the worst-case token count.",
 "";

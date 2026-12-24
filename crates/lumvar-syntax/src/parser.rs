@@ -164,12 +164,13 @@ impl Parser {
                     self.expect(&Tok::Colon, "`:`")?;
                     let v = match self.peek().clone() {
                         Tok::Int(n, None) => ModelVal::Int(n, self.bump().span),
+                        Tok::Float(f) => ModelVal::Float(f, self.bump().span),
                         Tok::Ident(_) => ModelVal::Ident(self.ident()?),
                         Tok::Kw(k @ (Kw::True | Kw::False)) => {
                             let span = self.bump().span;
                             ModelVal::Ident(Ident { name: if k == Kw::True { "true".into() } else { "false".into() }, span })
                         }
-                        _ => return self.err("an integer, `true`/`false` or format name"),
+                        _ => return self.err("a number, `true`/`false` or format name"),
                     };
                     fields.push((k, v));
                     if !self.eat(&Tok::Comma) {
