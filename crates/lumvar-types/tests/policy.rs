@@ -498,3 +498,22 @@ fn report_says_where_each_label_came_from() {
     assert_eq!(fetch.egress.from, "strict");
     assert_eq!(fetch.params[0].public.from, "strict");
 }
+
+#[test]
+fn policy_model_egress_blocks_secrets_and_audits_model_sink() {
+    let src = r#"model claude = "claude-sonnet-5-5"
+tool read_email(i: int) -> str<=256 @secret
+fn main() {
+  let (c, s) = gen open claude ++ read_email(0) max 16
+  drop c
+}"#;
+    let p_model = "[defaults]\nunlisted_tools = \"egress\"\n[models.claude]\negress = true\n";
+    let o1 = opts(Some(p_model), false);
+    err_with(src, &o1, "L0402");
+    let rep = report_with(src, &o1);
+    let main = rep.fns.iter().find(|f| f.name == "main").unwrap();
+    assert!(main.sinks.iter().any(|s| s.tool == "model:claude" && s.egress && !s.ok), "{:?}", main.sinks);
+
+    let p_default = "[defaults]\nunlisted_tools = \"egress\"\nhosted_models_egress = true\n";
+    err_with(src, &opts(Some(p_default), false), "L0402");
+}

@@ -43,6 +43,8 @@ pub enum ModelVal {
 #[derive(Clone, Debug)]
 pub struct ModelDecl {
     pub name: Ident,
+    /// `@egress` (hosted model outside the trust boundary; rejects `@secret` context data).
+    pub attrs: Vec<Attr>,
     pub hf_id: String,
     pub fields: Vec<(Ident, ModelVal)>,
     /// False for `model m = "id"` with no `{ ... }` block (a hosted API model).

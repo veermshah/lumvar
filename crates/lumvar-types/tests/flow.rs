@@ -407,3 +407,34 @@ fn quarantine_sugar_rolls_back_and_rejects_commit() {
         "L0132",
     );
 }
+
+#[test]
+fn egress_model_blocks_secret_data_and_allows_local_model() {
+    err(
+        r#"@egress model claude = "claude-sonnet-5-5"
+fn main() {
+  let (c, s) = gen open claude ++ inbox() max 16
+  drop c
+}"#,
+        "L0402",
+    );
+    err(
+        r#"@egress model claude = "claude-sonnet-5-5"
+fn main() {
+  if contains(inbox(), "x") {
+    let (c, s) = gen open claude ++ "public" max 16
+    drop c
+  }
+}"#,
+        "L0403",
+    );
+    // Same secret routed to a non-egress (local/VPC) model is allowed.
+    ok(r#"@egress model claude = "claude-sonnet-5-5"
+model local = "Qwen/Qwen2.5-7B-Instruct" { layers: 28, kv_heads: 4, head_dim: 128 }
+fn main() {
+  let (c, s) = gen open local ++ inbox() max 16
+  drop c
+  let (c2, pub_out) = gen open claude ++ "Write a public status note." max 16
+  drop c2
+}"#);
+}

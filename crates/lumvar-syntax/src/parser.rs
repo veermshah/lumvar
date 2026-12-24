@@ -139,8 +139,8 @@ impl Parser {
         while self.at(&Tok::At) {
             attrs.push(self.attr()?);
         }
-        if !attrs.is_empty() && !self.at_kw(Kw::Fn) && !self.at_kw(Kw::Tool) {
-            return self.err("`fn` or `tool` after attribute");
+        if !attrs.is_empty() && !self.at_kw(Kw::Fn) && !self.at_kw(Kw::Tool) && !self.at_kw(Kw::Model) {
+            return self.err("`fn`, `tool` or `model` after attribute");
         }
         match self.peek() {
             Tok::Kw(Kw::Model) => {
@@ -157,7 +157,7 @@ impl Parser {
                 let mut fields = Vec::new();
                 // `model m = "id"` with no field block declares a hosted API model.
                 if !self.eat(&Tok::LBrace) {
-                    return Ok(Item::Model(ModelDecl { name, hf_id, fields, has_block: false, span: start.to(self.prev_span()) }));
+                    return Ok(Item::Model(ModelDecl { name, attrs, hf_id, fields, has_block: false, span: start.to(self.prev_span()) }));
                 }
                 while !self.at(&Tok::RBrace) {
                     let k = self.ident()?;
@@ -177,7 +177,7 @@ impl Parser {
                     }
                 }
                 self.expect(&Tok::RBrace, "`}`")?;
-                Ok(Item::Model(ModelDecl { name, hf_id, fields, has_block: true, span: start.to(self.prev_span()) }))
+                Ok(Item::Model(ModelDecl { name, attrs, hf_id, fields, has_block: true, span: start.to(self.prev_span()) }))
             }
             Tok::Kw(Kw::Prefix) => {
                 self.bump();

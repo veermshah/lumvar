@@ -21,9 +21,19 @@ pub struct Policy {
     pub defaults: Defaults,
     #[serde(default)]
     pub tools: BTreeMap<String, ToolPolicy>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelPolicy>,
     /// Tools that one merged policy lists but another (which denies unlisted tools) does not.
     #[serde(skip)]
     pub denied: BTreeSet<String>,
+}
+
+/// `[models.NAME]`: marks whether a model is an egress boundary (e.g. a 3rd-party hosted API).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPolicy {
+    #[serde(default)]
+    pub egress: Option<bool>,
 }
 
 /// `[defaults]`. An omitted key means the strictest value (`deny`, `untrusted`).
@@ -36,6 +46,9 @@ pub struct Defaults {
     /// The trust level of an entry function's parameters (data from the host or the command line).
     #[serde(default)]
     pub entry_params: Option<Trust>,
+    /// When true, all hosted models (declared without KV geometry) are treated as `@egress`.
+    #[serde(default)]
+    pub hosted_models_egress: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -122,6 +135,16 @@ impl Policy {
         self.unlisted_tools() == Unlisted::Egress
     }
 
+    /// Whether this policy treats model `name` as an egress sink.
+    pub fn model_egress(&self, name: &str, hosted: bool) -> Option<bool> {
+        if self.models.get(name).and_then(|m| m.egress) == Some(true)
+            || (hosted && self.defaults.hosted_models_egress == Some(true))
+        {
+            return Some(true);
+        }
+        self.models.get(name).and_then(|m| m.egress)
+    }
+
     /// How this one policy sees tool `n`: its entry, the egress default for an
     /// unlisted tool, or `None` when it denies the tool.
     fn view(&self, n: &str) -> Option<ToolPolicy> {
@@ -154,10 +177,27 @@ impl Policy {
             };
             tools.insert(n.clone(), merged);
         }
+        let stricter_hosted_egress = match (self.defaults.hosted_models_egress, other.defaults.hosted_models_egress) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (a, b) => a.or(b),
+        };
+        let mut models = BTreeMap::new();
+        for n in self.models.keys().chain(other.models.keys()).collect::<BTreeSet<_>>() {
+            let eg = match (self.models.get(n).and_then(|m| m.egress), other.models.get(n).and_then(|m| m.egress)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (a, b) => a.or(b),
+            };
+            models.insert(n.clone(), ModelPolicy { egress: eg });
+        }
         Policy {
             version: self.version.or(other.version),
-            defaults: Defaults { unlisted_tools: Some(stricter_unlisted), entry_params: Some(stricter_entry) },
+            defaults: Defaults {
+                unlisted_tools: Some(stricter_unlisted),
+                entry_params: Some(stricter_entry),
+                hosted_models_egress: stricter_hosted_egress,
+            },
             tools,
+            models,
             denied,
         }
     }

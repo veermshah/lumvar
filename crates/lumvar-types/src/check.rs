@@ -25,6 +25,8 @@ pub struct ModelInfo {
     /// `kv_heads` or `head_dim`): token budgets still check, KV-byte budgets
     /// cannot and are skipped by the planner.
     pub hosted: bool,
+    /// Declared `@egress` (sends context data outside the trust boundary).
+    pub egress: bool,
 }
 
 impl ModelInfo {
@@ -343,6 +345,18 @@ impl<'a> Checker<'a> {
     }
 
     fn model_decl(&mut self, m: &ModelDecl) {
+        let mut egress = false;
+        for a in &m.attrs {
+            match a.name.name.as_str() {
+                "egress" => {
+                    if !a.args.is_empty() {
+                        self.err("L0118", a.span, "`@egress` takes no arguments");
+                    }
+                    egress = true;
+                }
+                other => self.err("L0118", a.name.span, format!("unknown model attribute `@{other}` (expected `@egress`)")),
+            }
+        }
         let mut info = ModelInfo {
             name: m.name.name.clone(),
             hf_id: m.hf_id.clone(),
@@ -353,6 +367,7 @@ impl<'a> Checker<'a> {
             block: 16,
             max_ctx: None,
             hosted: false,
+            egress,
         };
         let mut have = HashSet::new();
         // A hosted API model: `model m = "id"` with no block, or `{ hosted: true, ... }`.

@@ -466,6 +466,7 @@ struct An<'a> {
     prog: &'a Program,
     ck: &'a Checked,
     tools: HashMap<String, ToolFlow>,
+    egress_models: HashMap<String, &'static str>,
     diags: Vec<Diagnostic>,
     reported: HashSet<(&'static str, Span)>,
     frames: Vec<Frame>,
@@ -757,10 +758,25 @@ pub fn analyze_with(
         .policy
         .as_ref()
         .is_some_and(|p| p.entry_params() == Trust::Untrusted);
+    let mut egress_models = HashMap::new();
+    for (mname, minfo) in &ck.models {
+        let pol_eg = opts.policy.as_ref().and_then(|p| p.model_egress(mname, minfo.hosted)).unwrap_or(false);
+        let inline_eg = minfo.egress;
+        let from = match (pol_eg, inline_eg) {
+            (true, true) => Some("policy+inline"),
+            (true, false) => Some("policy"),
+            (false, true) => Some("inline"),
+            (false, false) => None,
+        };
+        if let Some(origin) = from {
+            egress_models.insert(mname.clone(), origin);
+        }
+    }
     let mut an = An {
         prog,
         ck,
         tools,
+        egress_models,
         diags: vec![],
         reported: HashSet::new(),
         frames: vec![],
@@ -1284,8 +1300,54 @@ impl<'a> An<'a> {
                     None => Label::BOTTOM,
                 };
                 // The model is an arbitrary function of its whole context.
-                let kv = last_kv(&segs).join(st.eff_pc()).join(sl);
+                let ctx_label = last_kv(&segs);
+                let pc = st.eff_pc();
+                let kv = ctx_label.join(pc).join(sl);
                 let kw = e.kw.unwrap_or(e.span);
+                let model_name = match self.ck.ty(ctx) {
+                    Ty::Ctx { model, .. } => Some(model.clone()),
+                    _ => None,
+                };
+                if let Some(mname) = model_name.filter(|m| self.egress_models.contains_key(m)) {
+                    let mut ok = true;
+                    let mut viol_path: Option<Vec<PathStep>> = None;
+                    if ctx_label.secret {
+                        ok = false;
+                        let last = format!("it is sent to egress model `{mname}` (`gen`)");
+                        viol_path.get_or_insert_with(|| self.path_to(ctx_label, true, kw, last.clone()));
+                        let d = Diagnostic::error("L0402", kw, format!("secret data reaches egress model `{mname}` (`gen`)"));
+                        let d = self.with_path(d, ctx_label, true, kw, last);
+                        self.push(
+                            d.note("sending secret data to an external model provider leaks it outside the trust boundary")
+                                .help("route secret data to a non-egress (local/VPC) model, keep the secret out of this context, or `declassify(...)` trusted data first"),
+                        );
+                    }
+                    if pc.secret {
+                        ok = false;
+                        let last = format!("so whether egress model `{mname}` runs reveals it");
+                        viol_path.get_or_insert_with(|| self.path_to(pc, true, kw, last.clone()));
+                        let d = Diagnostic::error("L0403", kw, format!("whether egress model `{mname}` runs depends on secret data"));
+                        let d = self.with_path(d, pc, true, kw, last);
+                        self.push(d.help("decide on public data before calling the egress model, or route the branch to a local/VPC model"));
+                    }
+                    let key = self.key(e.span);
+                    let entry = self.sinks.entry(key).or_insert(SinkUse {
+                        tool: format!("model:{mname}"),
+                        span: kw,
+                        privileged: false,
+                        egress: true,
+                        pc: Label::BOTTOM,
+                        args: vec![("context".into(), Label::BOTTOM)],
+                        ok: true,
+                        path: vec![],
+                    });
+                    entry.pc = entry.pc.join(pc);
+                    entry.args[0].1 = entry.args[0].1.join(ctx_label);
+                    entry.ok &= ok;
+                    if entry.path.is_empty() {
+                        entry.path = viol_path.unwrap_or_default();
+                    }
+                }
                 let kv = self.step(kv, kw, "the model reads it, so its reply depends on it (`gen`)");
                 segs.push(Seg { name: None, kv });
                 let choices = match constraint {
