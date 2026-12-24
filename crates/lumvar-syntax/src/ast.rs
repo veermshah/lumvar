@@ -191,6 +191,7 @@ pub enum StmtKind {
     Expr(Expr),
     Drop(Vec<Expr>),
     Return(Option<Expr>),
+    Break,
     If { cond: Expr, then: Block, els: Option<Block> },
     For { var: Ident, iter: ForIter, body: Block },
     Commit(Expr),

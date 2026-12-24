@@ -1871,3 +1871,56 @@ fn main() -> str<=32 {
     assert_eq!(rep_json["result"], rec_json["result"]);
     assert_eq!(rep_json["engine"], "fixture");
 }
+
+#[test]
+fn break_linearity_and_runtime_early_exit() {
+    let d = scratch("break_loops");
+    // Valid early exit: runs i=0, i=1, then breaks at i=2.
+    std::fs::write(
+        d.join("ok.lum"),
+        r#"
+fn main() -> int {
+  let count = 0
+  for i in 0..5 {
+    if i == 2 {
+      break
+    }
+    count = count + 1
+  }
+  return count
+}
+"#,
+    )
+    .unwrap();
+    let (code, out, err) = lumvar_in(&d, &["run", "ok.lum", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let j: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(j["result"], 2, "{j}");
+
+    // `break` outside a loop fails with L0118.
+    std::fs::write(d.join("outside.lum"), "fn main() { break }\n").unwrap();
+    let (code, _, err) = lumvar_in(&d, &["check", "outside.lum"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("[L0118]"), "{err}");
+
+    // `break` with an unconsumed loop-local context fails with L0102.
+    std::fs::write(
+        d.join("leak.lum"),
+        r#"
+model m = "claude-sonnet-5-5"
+fn main() {
+  for i in 0..3 {
+    let c = open m
+    if i == 1 {
+      break
+    }
+    drop c
+  }
+}
+"#,
+    )
+    .unwrap();
+    let (code, _, err) = lumvar_in(&d, &["check", "leak.lum"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("[L0102]"), "{err}");
+}

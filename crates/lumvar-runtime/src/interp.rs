@@ -93,6 +93,7 @@ type R<T> = Result<T, RuntimeError>;
 
 enum Flow {
     Normal,
+    Break,
     Return(Value),
     Commit(Value),
     Rollback(Value),
@@ -500,6 +501,9 @@ impl<'a> Interp<'a> {
                 };
                 return Ok(Flow::Return(v));
             }
+            StmtKind::Break => {
+                return Ok(Flow::Break);
+            }
             StmtKind::If { cond, then, els } => {
                 let c = matches!(self.eval(cond)?, Value::Bool(true));
                 if c {
@@ -527,6 +531,7 @@ impl<'a> Interp<'a> {
                     self.scopes.pop();
                     match f? {
                         Flow::Normal => {}
+                        Flow::Break => break,
                         other => return Ok(other),
                     }
                 }

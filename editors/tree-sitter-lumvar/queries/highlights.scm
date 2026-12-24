@@ -9,6 +9,7 @@
   "fn"
   "let"
   "return"
+  "break"
   "fork"
   "gen"
   "max"

@@ -706,6 +706,10 @@ impl<'a> Planner<'a> {
                 self.returns.last_mut().unwrap().push((snapshot, v));
                 st.diverged = true;
             }
+            StmtKind::Break => {
+                // Static worst-case bounds over all N iterations remain sound on early exit.
+                st.diverged = true;
+            }
             StmtKind::If { cond, then, els } => {
                 self.eval(st, cond);
                 let mut a = st.clone();

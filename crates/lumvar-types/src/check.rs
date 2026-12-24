@@ -205,6 +205,8 @@ struct FnCtx {
     returned: Option<Ty>,
 }
 
+type LinSnapshot = Vec<((usize, String), bool, Option<Spans>)>;
+
 pub struct Checker<'a> {
     pub out: Checked,
     pub diags: Vec<Diagnostic>,
@@ -212,11 +214,13 @@ pub struct Checker<'a> {
     scopes: Vec<Scope>,
     diverged: bool,
     specs: Vec<SpecFrame>,
+    /// Active `for` loops: (outer_lin_snapshot, loop_scope_depth, spec_depth).
+    loops: Vec<(LinSnapshot, usize, usize)>,
     fnc: Option<FnCtx>,
 }
 
 pub fn check(prog: &Program) -> (Checked, Vec<Diagnostic>) {
-    let mut c = Checker { out: Checked::default(), diags: vec![], prog, scopes: vec![], diverged: false, specs: vec![], fnc: None };
+    let mut c = Checker { out: Checked::default(), diags: vec![], prog, scopes: vec![], diverged: false, specs: vec![], loops: vec![], fnc: None };
     c.run();
     (c.out, c.diags)
 }
@@ -768,6 +772,50 @@ impl<'a> Checker<'a> {
                 }
                 self.diverged = true;
             }
+            StmtKind::Break => {
+                let Some((before, loop_scope_depth, loop_spec_depth)) = self.loops.last().cloned() else {
+                    self.err("L0118", s.span, "`break` can only be used inside a `for` loop");
+                    self.diverged = true;
+                    return;
+                };
+                if self.specs.len() > loop_spec_depth {
+                    self.err("L0118", s.span, "`break` cannot cross a `speculate`/`quarantine` boundary");
+                    self.diverged = true;
+                    return;
+                }
+                // Any context created inside the loop body must be consumed before breaking.
+                let mut leaked = Vec::new();
+                for sc in &self.scopes[loop_scope_depth..] {
+                    for (n, v) in &sc.vars {
+                        if v.ty.is_ctx() && matches!(v.state, LinState::Live) {
+                            leaked.push(n.clone());
+                        }
+                    }
+                }
+                leaked.sort();
+                for n in leaked {
+                    self.err("L0102", s.span, format!("context `{n}` is still live at this `break`"));
+                }
+                // Outer contexts must match the state at the start of the loop.
+                let after = self.lin_snapshot();
+                for (x, y) in before.iter().zip(&after) {
+                    if x.1 != y.1 {
+                        self.diags.push(
+                            Diagnostic::error("L0104", s.span, format!("`break` leaves context `{}` in a different state than the loop expects", x.0 .1))
+                                .note("consume (or keep) it consistently before breaking"),
+                        );
+                    }
+                    if let (Some(sa), Some(sb)) = (&x.2, &y.2) {
+                        if x.1 && y.1 && sa != sb {
+                            self.diags.push(
+                                Diagnostic::error("L0104", s.span, format!("`break` changes the labelled spans of context `{}`", x.0 .1))
+                                    .note("splice or relabel spans back before breaking"),
+                            );
+                        }
+                    }
+                }
+                self.diverged = true;
+            }
             StmtKind::If { cond, then, els } => {
                 let ct = self.expr(cond);
                 self.expect_compat(&Ty::Bool, &ct, cond.span);
@@ -833,10 +881,12 @@ impl<'a> Checker<'a> {
                     },
                 };
                 let before = self.lin_snapshot();
+                self.loops.push((before.clone(), self.scopes.len(), self.specs.len()));
                 self.push(false);
                 self.bind(var, elem_ty);
                 self.block_stmts(body);
                 self.pop(Span::new(body.span.end.saturating_sub(1), body.span.end));
+                self.loops.pop();
                 if self.diverged {
                     // A loop body that always returns: treat the loop as possibly not running.
                     self.diverged = false;
@@ -1743,6 +1793,7 @@ pub fn collect_calls_block(b: &Block, out: &mut Vec<(String, Span)>) {
                 }
                 collect_calls_block(body, out);
             }
+            StmtKind::Break => {}
         }
     }
 }

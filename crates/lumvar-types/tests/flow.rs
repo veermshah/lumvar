@@ -563,3 +563,20 @@ fn main() {
         "L0400",
     );
 }
+
+#[test]
+fn untrusted_break_taints_subsequent_privileged_calls_in_loop() {
+    err(
+        r#"
+fn main() {
+  for i in 0..5 {
+    if contains(fetch("u"), "stop") {
+      break
+    }
+    let r = archive("ok")
+  }
+}
+"#,
+        "L0401",
+    );
+}

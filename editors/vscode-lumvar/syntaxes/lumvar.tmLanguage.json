@@ -42,7 +42,7 @@
       "patterns": [
         {
           "name": "keyword.control.lumvar",
-          "match": "\\b(?:model|prefix|tool|schema|const|import|fn|let|return|fork|gen|max|as|json|choice|stop|drop|splice|at|with|if|else|for|in|open|true|false)\\b"
+          "match": "\\b(?:model|prefix|tool|schema|const|import|fn|let|return|break|fork|gen|max|as|json|choice|stop|drop|splice|at|with|if|else|for|in|open|true|false)\\b"
         }
       ]
     },

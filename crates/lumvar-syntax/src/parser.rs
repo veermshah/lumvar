@@ -431,6 +431,10 @@ impl Parser {
                     StmtKind::Return(Some(self.expr()?))
                 }
             }
+            Tok::Kw(Kw::Break) => {
+                self.bump();
+                StmtKind::Break
+            }
             Tok::Kw(Kw::Drop) => {
                 self.bump();
                 let mut es = vec![self.expr()?];
@@ -852,6 +856,7 @@ fn desugar_quarantine_block(body: &mut Block) -> PResult<()> {
                     }
                 }
                 StmtKind::For { body, .. } => reject_commits(body)?,
+                StmtKind::Break => {}
                 _ => {}
             }
         }

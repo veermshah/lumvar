@@ -247,7 +247,7 @@ Tools can also declare structured return types (`schema`, `[T; <=N]`, `int`, `fl
 
 | symptom | fix |
 |---|---|
-| L0003 unbounded loop (`while`, `loop`) | every loop needs a static bound: `for i in 0..MAX { ... }` with a constant `MAX`; leave early with `return` or a flag |
+| L0003 unbounded loop (`while`, `loop`) | every loop needs a static bound: `for i in 0..MAX { ... }` with a constant `MAX`; leave early with `break` or `return` |
 | L0101 use of moved context | you used `c` after `c ++ ...`; write `let c = c ++ ...` |
 | L0102 context never consumed | add `drop c` at the end (and before early `return`), or return it |
 | L0103 branches disagree | do the same thing to the context in both branches |

@@ -130,6 +130,7 @@ module.exports = grammar({
       choice(
         $.let_stmt,
         $.return_stmt,
+        $.break_stmt,
         $.commit_stmt,
         $.rollback_stmt,
         $.drop_stmt,
@@ -151,6 +152,7 @@ module.exports = grammar({
     tuple_pattern: ($) => seq("(", commaSep($.identifier), ")"),
 
     return_stmt: ($) => seq("return", optional($._expr), optional(";")),
+    break_stmt: ($) => seq("break", optional(";")),
     commit_stmt: ($) => seq("commit", $._expr, optional(";")),
     rollback_stmt: ($) => seq("rollback", $._expr, optional(";")),
     drop_stmt: ($) => seq("drop", $._expr, optional(";")),

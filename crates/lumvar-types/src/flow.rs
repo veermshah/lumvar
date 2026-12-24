@@ -473,6 +473,8 @@ struct An<'a> {
     reported: HashSet<(&'static str, Span)>,
     frames: Vec<Frame>,
     specs: Vec<Vec<Exit>>,
+    /// Active `for` loops: (accumulated break pc, states exiting via `break`).
+    loop_breaks: Vec<(Label, Vec<St>)>,
     calls: Vec<Span>,
     mult: u64,
     sinks: BTreeMap<(Vec<Span>, Span), SinkUse>,
@@ -804,6 +806,7 @@ pub fn analyze_with(
         reported: HashSet::new(),
         frames: vec![],
         specs: vec![],
+        loop_breaks: vec![],
         calls: vec![],
         mult: 1,
         sinks: BTreeMap::new(),
@@ -1175,6 +1178,16 @@ impl<'a> An<'a> {
                 }
                 st.diverged = true;
             }
+            StmtKind::Break => {
+                if let Some((brk_pc, exits)) = self.loop_breaks.last_mut() {
+                    let pc = st.eff_pc();
+                    *brk_pc = brk_pc.join(pc);
+                    let mut snap = st.clone();
+                    snap.sticky = snap.sticky.join(pc);
+                    exits.push(snap);
+                }
+                st.diverged = true;
+            }
             StmtKind::If { cond, then, els } => {
                 let cl = self.eval(st, cond).label();
                 let cl = self.step(cl, cond.span, "it decides which branch of this `if` runs");
@@ -1222,29 +1235,45 @@ impl<'a> An<'a> {
                 };
                 let il = self.step(il, for_iter_span(iter), "it decides how often this loop runs");
                 let outer_pc = st.pc;
+                let outer_scopes = st.scopes.len();
                 let saved_mult = self.mult;
                 self.mult = self.mult.saturating_mul(trips.max(1));
+                self.loop_breaks.push((Label::BOTTOM, Vec::new()));
                 let mut cur = st.clone();
+                let mut brk_pc = Label::BOTTOM;
                 for _ in 0..64 {
                     let mut b = cur.clone();
-                    b.pc = outer_pc.join(il);
+                    b.pc = outer_pc.join(il).join(brk_pc);
                     b.scopes.push(HashMap::new());
                     let lv = FVal::data(il.join(b.eff_pc()));
                     self.bind(&mut b, &Pattern::Ident(var.clone()), lv);
                     self.block_stmts(&mut b, body);
                     b.scopes.pop();
                     if b.diverged {
-                        // The loop may exit the function; whatever follows depends on that decision.
+                        // The loop may exit via return/break; whatever follows depends on that decision.
                         b = cur.clone();
                         b.sticky = b.sticky.join(il.join(outer_pc));
                     }
                     b.pc = outer_pc;
-                    let next = merge(&cur, &b, il);
-                    if next == cur {
+                    let mut next = merge(&cur, &b, il);
+                    let (new_brk_pc, exits) = {
+                        let top = self.loop_breaks.last_mut().unwrap();
+                        (top.0, std::mem::take(&mut top.1))
+                    };
+                    for mut ex in exits {
+                        ex.scopes.truncate(outer_scopes);
+                        ex.pc = outer_pc;
+                        ex.diverged = false;
+                        next = merge(&next, &ex, il.join(new_brk_pc));
+                    }
+                    let same_brk = new_brk_pc == brk_pc;
+                    brk_pc = new_brk_pc;
+                    if next == cur && same_brk {
                         break;
                     }
                     cur = next;
                 }
+                self.loop_breaks.pop();
                 self.mult = saved_mult;
                 cur.pc = outer_pc;
                 *st = cur;
