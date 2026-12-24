@@ -686,6 +686,14 @@ impl Parser {
                 let span = start.to(body.span);
                 Ok(self.mk(ExprKind::Speculate { ctx: Box::new(ctx), body }, span))
             }
+            Tok::Kw(Kw::Quarantine) => {
+                self.bump();
+                let ctx = self.postfix()?;
+                let mut body = self.block()?;
+                desugar_quarantine_block(&mut body)?;
+                let span = start.to(body.span);
+                Ok(self.mk(ExprKind::Speculate { ctx: Box::new(ctx), body }, span))
+            }
             _ => self.postfix(),
         }
     }
@@ -814,4 +822,49 @@ fn expr_to_pattern(e: &Expr) -> PResult<Pattern> {
         ExprKind::Tuple(es) => Ok(Pattern::Tuple(es.iter().map(expr_to_pattern).collect::<PResult<_>>()?, e.span)),
         _ => Err(Diagnostic::error("L0002", e.span, "left side of `=` must be a variable or a tuple of variables")),
     }
+}
+
+/// Convert `quarantine ctx { ... expr }` into a rollback-only `speculate` block.
+/// Rejects any `commit` inside the body so the context is always restored.
+fn desugar_quarantine_block(body: &mut Block) -> PResult<()> {
+    fn reject_commits(b: &Block) -> PResult<()> {
+        for s in &b.stmts {
+            match &s.kind {
+                StmtKind::Commit(_) => {
+                    return Err(Diagnostic::error("L0132", s.span, "`commit` is not allowed inside `quarantine` (a quarantine always rolls back the context)"));
+                }
+                StmtKind::If { then, els, .. } => {
+                    reject_commits(then)?;
+                    if let Some(e) = els {
+                        reject_commits(e)?;
+                    }
+                }
+                StmtKind::For { body, .. } => reject_commits(body)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn trailing_expr_to_rollback(b: &mut Block) {
+        let Some(last) = b.stmts.last_mut() else { return };
+        match &mut last.kind {
+            StmtKind::Expr(_) => {
+                let sp = last.span;
+                let old = std::mem::replace(&mut last.kind, StmtKind::Rollback(Expr { id: 0, kind: ExprKind::Tuple(vec![]), span: sp, kw: None }));
+                if let StmtKind::Expr(e) = old {
+                    last.kind = StmtKind::Rollback(e);
+                }
+            }
+            StmtKind::If { then, els, .. } => {
+                trailing_expr_to_rollback(then);
+                if let Some(e) = els {
+                    trailing_expr_to_rollback(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    reject_commits(body)?;
+    trailing_expr_to_rollback(body);
+    Ok(())
 }

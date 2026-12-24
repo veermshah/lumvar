@@ -953,11 +953,11 @@ fn audit(paths: &[PathBuf], entry: Option<&str>, format: Format, baseline: Optio
                     for c in &f.casts {
                         match c.kind {
                             "endorse" => println!(
-                                "  endorse   line {:<4} {} value(s), {} bit(s) x {} run(s)",
+                                "  endorse   line {:<4} pick from {} fixed option(s), up to {} run(s) ({} bit(s) each)",
                                 line(c.span),
                                 c.options.map(|o| o.to_string()).unwrap_or_else(|| "unbounded".into()),
-                                fmt_bits(c.bits),
-                                c.times
+                                c.times,
+                                fmt_bits(c.bits)
                             ),
                             _ => println!("  declassify line {}", line(c.span)),
                         }

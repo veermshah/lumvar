@@ -66,11 +66,11 @@ tool fetch(url: str<=128) -> str<=2048                   // untrusted: anyone ca
 @budget(endorse = 2bits)
 fn main() {
   let base = open SYS
-  // Quarantine: the page is read inside a speculation that always rolls back,
+  // Quarantine: the page is read inside a sandbox that always rolls back,
   // so `base` never holds page text. Only a yes/no choice escapes.
-  let (base, verdict) = speculate base {
+  let (base, verdict) = quarantine base {
     let (c, v) = gen base ++ "\n<page>\n" ++ fetch("https://status.example.com") ++ "\n</page>\nIs any service down?" max 4 as choice["yes", "no"]
-    rollback v
+    v
   }
   if endorse(verdict) == "yes" {
     let r = open_ticket("Service outage reported on the status page")

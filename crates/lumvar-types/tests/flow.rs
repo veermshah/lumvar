@@ -381,3 +381,29 @@ fn audit_lists_sources_and_sinks() {
     assert_eq!(main.sinks.len(), 2);
     assert!(main.sinks.iter().all(|s| s.ok && !s.pc.untrusted));
 }
+
+#[test]
+fn quarantine_sugar_rolls_back_and_rejects_commit() {
+    ok(r#"fn main() {
+  let base = open SYS
+  let (base, verdict) = quarantine base {
+    let (c, v) = gen base ++ inbox() max 8 as choice["a", "b"]
+    v
+  }
+  let r = archive(endorse(verdict))
+  let (base, note) = gen base ++ "ok" max 8
+  let r2 = send("me@example.com", note)
+  drop base
+}"#);
+    err(
+        r#"fn main() {
+  let base = open SYS
+  let (base, verdict) = quarantine base {
+    let (c, v) = gen base ++ inbox() max 8 as choice["a", "b"]
+    commit (c, v)
+  }
+  drop base
+}"#,
+        "L0132",
+    );
+}
