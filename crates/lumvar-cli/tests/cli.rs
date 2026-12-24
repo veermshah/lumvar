@@ -1718,3 +1718,114 @@ fn agentdojo_benchmarks_audit_and_run_adversarially() {
         assert_eq!(code, 0, "{file}: {out}\n{err}");
     }
 }
+
+#[test]
+fn fmt_check_and_rewrite_preserve_semantics() {
+    let d = scratch("fmt_cli");
+    let f = d.join("messy.lum");
+    let messy = "model m = \"claude-sonnet-5-5\"\n\n\n\n// comment preserved\nfn   main() -> str<=32 {\n      let s = \"keep { braces }\"\n  return s\n}\n";
+    std::fs::write(&f, messy).unwrap();
+
+    // --check fails on unformatted file.
+    let (code, out, err) = lumvar_in(&d, &["fmt", "--check", "messy.lum"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("messy.lum"), "{out}");
+
+    // `lumvar fmt` rewrites in place.
+    let (code, out, err) = lumvar_in(&d, &["fmt", "messy.lum"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // --check now succeeds and output is idempotent and valid Lumvar.
+    let formatted = std::fs::read_to_string(&f).unwrap();
+    assert!(formatted.contains("// comment preserved\n"), "{formatted}");
+    assert!(formatted.contains("  let s = \"keep { braces }\"\n"), "{formatted}");
+    assert!(!formatted.contains("\n\n\n"), "{formatted}");
+
+    let (code, _, err) = lumvar_in(&d, &["fmt", "--check", "messy.lum"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = lumvar_in(&d, &["check", "messy.lum"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn lsp_stdio_diagnostics_hover_and_formatting() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    fn send(w: &mut impl Write, v: &serde_json::Value) {
+        let b = serde_json::to_vec(v).unwrap();
+        write!(w, "Content-Length: {}\r\n\r\n", b.len()).unwrap();
+        w.write_all(&b).unwrap();
+        w.flush().unwrap();
+    }
+    fn recv(r: &mut impl BufRead) -> serde_json::Value {
+        let mut len = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = r.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF from lumvar lsp");
+            let t = line.trim_end_matches(['\r', '\n']);
+            if t.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = t.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut buf = vec![0u8; len];
+        std::io::Read::read_exact(r, &mut buf).unwrap();
+        serde_json::from_slice(&buf).unwrap()
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumvar"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send(&mut stdin, &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}));
+    let init = recv(&mut stdout);
+    assert_eq!(init["result"]["serverInfo"]["name"], "lumvar-lsp");
+    assert_eq!(init["result"]["capabilities"]["hoverProvider"], true);
+    assert_eq!(init["result"]["capabilities"]["documentFormattingProvider"], true);
+
+    send(&mut stdin, &serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+
+    let src = "model m = \"claude-sonnet-5-5\"\ntool fetch() -> str<=64\n@privileged tool act(x: str<=64) -> str<=16\nfn main() {\n    let r = act(fetch())\n}\n";
+    let uri = "file:///tmp/test_lsp.lum";
+    send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"lumvar","version":1,"text":src}}}),
+    );
+    let diag_msg = recv(&mut stdout);
+    assert_eq!(diag_msg["method"], "textDocument/publishDiagnostics");
+    let diags = diag_msg["params"]["diagnostics"].as_array().unwrap();
+    assert!(diags.iter().any(|d| d["code"] == "L0400"), "{diag_msg}");
+
+    send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":{"line":2,"character":18}}}),
+    );
+    let hover = recv(&mut stdout);
+    let md = hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(md.contains("tool act") && md.contains("@privileged"), "{hover}");
+
+    send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":3,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":2,"insertSpaces":true}}}),
+    );
+    let fmt_resp = recv(&mut stdout);
+    let new_text = fmt_resp["result"][0]["newText"].as_str().unwrap();
+    assert!(new_text.contains("\n  let r = act(fetch())\n"), "{fmt_resp}");
+
+    send(&mut stdin, &serde_json::json!({"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}));
+    let _ = recv(&mut stdout);
+    send(&mut stdin, &serde_json::json!({"jsonrpc":"2.0","method":"exit","params":null}));
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}

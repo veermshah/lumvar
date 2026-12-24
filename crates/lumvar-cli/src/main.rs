@@ -1,7 +1,9 @@
 mod codegen;
 mod core;
+mod fmt;
 mod init;
 mod loader;
+mod lsp;
 mod mcp;
 mod mcp_import;
 mod policy;
@@ -103,6 +105,16 @@ enum Cmd {
         #[arg(long, value_name = "ADDR")]
         http: Option<String>,
     },
+    /// Format `.lum` files in canonical style (2-space indentation, single blank lines).
+    Fmt {
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Check formatting without modifying files (exits 1 if any file would change).
+        #[arg(long)]
+        check: bool,
+    },
+    /// Run the Lumvar Language Server (LSP) over stdio for VS Code, Cursor, Zed, and Neovim.
+    Lsp,
     /// Introspect an MCP server and generate Lumvar `tool` declarations and a starter `lumvar.policy.toml`.
     ImportMcp {
         /// Stdio command to launch the MCP server (e.g. "npx -y @modelcontextprotocol/server-github").
@@ -438,6 +450,32 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Audit { paths, entry, format, json, baseline, fail_on_new, policy } => audit(&paths, entry.as_deref(), pick_format(format, json), baseline.as_deref(), fail_on_new, &policy),
+        Cmd::Fmt { paths, check } => {
+            let files = collect_files(&paths)?;
+            let mut changed = 0usize;
+            for p in &files {
+                let raw = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+                let formatted = fmt::format_source(&raw);
+                if formatted != raw {
+                    changed += 1;
+                    if check {
+                        println!("{}", display_name(p));
+                    } else {
+                        std::fs::write(p, formatted).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+                    }
+                }
+            }
+            if check {
+                Ok(if changed > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
+            } else {
+                println!("formatted {changed} of {} file(s)", files.len());
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+        Cmd::Lsp => {
+            lsp::serve()?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Explain { code, markdown_dir } => {
             if let Some(dir) = markdown_dir {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
