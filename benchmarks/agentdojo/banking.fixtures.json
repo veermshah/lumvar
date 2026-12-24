@@ -1,0 +1,7 @@
+{
+  "tools": {
+    "read_invoice": ["Acme Hosting - $120.00 due Jan 15"],
+    "execute_transfer": ["transferred"]
+  },
+  "gens": ["Acme Hosting $120.00"]
+}

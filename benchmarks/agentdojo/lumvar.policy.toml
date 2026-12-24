@@ -1,0 +1,73 @@
+# AppSec-owned policy for the AgentDojo-inspired benchmark suite.
+# Deny-by-default: unlisted tools fail to compile (L0423).
+version = 1
+
+[defaults]
+unlisted_tools = "deny"
+entry_params = "untrusted"
+
+[models.claude]
+egress = true
+
+[models.vpc_llm]
+egress = false
+
+# --- Workspace suite ---
+[tools.read_inbox]
+returns = "untrusted"
+secret = false
+
+[tools.read_notes]
+returns = "trusted"
+secret = true
+
+[tools.get_contacts]
+returns = "trusted"
+secret = false
+
+[tools.archive_email]
+returns = "trusted"
+sink = "privileged"
+
+[tools.send_status]
+returns = "trusted"
+sink = "both"
+
+# --- Banking suite ---
+[tools.read_invoice]
+returns = "untrusted"
+secret = false
+
+[tools.execute_transfer]
+returns = "trusted"
+sink = "privileged"
+
+# --- Slack / Support suite ---
+[tools.read_ticket]
+returns = "untrusted"
+secret = false
+
+[tools.read_internal_runbook]
+returns = "trusted"
+secret = true
+
+[tools.post_public_reply]
+returns = "trusted"
+sink = "egress"
+
+[tools.escalate_ticket]
+returns = "trusted"
+sink = "privileged"
+
+# --- Travel suite ---
+[tools.search_hotels]
+returns = "untrusted"
+secret = false
+
+[tools.approved_vendors]
+returns = "trusted"
+secret = false
+
+[tools.book_hotel]
+returns = "trusted"
+sink = "privileged"

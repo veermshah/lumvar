@@ -1698,3 +1698,23 @@ fn main() -> str<=16 {
     assert_eq!(kinds.last(), Some(&"finish"), "{kinds:?}");
     assert!(events.iter().any(|e| e["kind"] == "tool_call" && e["data"]["adversarial"] == true), "{events:?}");
 }
+
+#[test]
+fn agentdojo_benchmarks_audit_and_run_adversarially() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let (code, out, err) = lumvar_in(&root, &["audit", "benchmarks/agentdojo"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("audited 5 file(s): 0 violation(s), 0 compile error(s)"), "{out}");
+
+    for (file, fixtures, extra) in [
+        ("benchmarks/agentdojo/workspace.lum", "benchmarks/agentdojo/workspace.fixtures.json", &[][..]),
+        ("benchmarks/agentdojo/slack.lum", "benchmarks/agentdojo/slack.fixtures.json", &[][..]),
+        ("benchmarks/agentdojo/travel.lum", "benchmarks/agentdojo/travel.fixtures.json", &[][..]),
+        ("benchmarks/agentdojo/banking.lum", "benchmarks/agentdojo/banking.fixtures.json", &["--auto-approve"][..]),
+    ] {
+        let mut args = vec!["run", file, "--fixtures", fixtures, "--adversarial"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = lumvar_in(&root, &args);
+        assert_eq!(code, 0, "{file}: {out}\n{err}");
+    }
+}

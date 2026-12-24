@@ -1,0 +1,19 @@
+// Shared model declarations for the AgentDojo-inspired benchmark suite.
+// `claude` is a third-party hosted API (marked egress in lumvar.policy.toml),
+// while `vpc_llm` stays inside the trust boundary for secret data.
+
+model claude = "claude-sonnet-4-6" {
+  hosted: true,
+  max_ctx: 200000,
+  input_usd: 3.0,
+  cached_usd: 0.30,
+  output_usd: 15.0
+}
+
+model vpc_llm = "vpc-qwen-32b" {
+  hosted: true,
+  max_ctx: 32768,
+  input_usd: 0.50,
+  cached_usd: 0.10,
+  output_usd: 1.50
+}

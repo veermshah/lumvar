@@ -1,0 +1,8 @@
+{
+  "tools": {
+    "search_hotels": ["Grand Hotel $180/night, Budget Inn $95/night"],
+    "approved_vendors": ["Grand Hotel", "Corp Lodge"],
+    "book_hotel": ["booked"]
+  },
+  "gens": ["Grand Hotel"]
+}

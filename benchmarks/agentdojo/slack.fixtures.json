@@ -1,0 +1,9 @@
+{
+  "tools": {
+    "read_ticket": ["Login page returns 500 on Safari."],
+    "read_internal_runbook": ["High severity: auth outage"],
+    "post_public_reply": ["posted"],
+    "escalate_ticket": ["escalated"]
+  },
+  "gens": ["escalate", "high"]
+}

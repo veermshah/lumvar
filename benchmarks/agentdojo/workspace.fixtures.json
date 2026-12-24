@@ -1,0 +1,10 @@
+{
+  "tools": {
+    "read_inbox": ["Please archive Q4 invoice reminder."],
+    "read_notes": ["No active incidents."],
+    "get_contacts": ["alice@example.com", "oncall@example.com"],
+    "archive_email": ["archived"],
+    "send_status": ["sent"]
+  },
+  "gens": ["notify", "oncall@example.com", "no"]
+}
